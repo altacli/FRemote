@@ -4,6 +4,9 @@ import net from 'net';
 import tls from 'tls';
 import path from 'path';
 import fs from 'fs';
+import os from 'os';
+import crypto from 'crypto';
+import { execFile } from 'child_process';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { Readable, Writable } from 'stream';
@@ -622,6 +625,211 @@ async function startServer(): Promise<void> {
       res.json({ ok: true });
     } catch {
       res.status(500).json({ ok: false, message: 'Yedek dosyası silinemedi.' });
+    }
+  });
+
+  // Uzak RDP panosundan gelen dosya/klasörleri yerel Windows panosuna (CF_HDROP) aktarma (yalnızca masaüstü + loopback)
+  const RDP_CLIPBOARD_STAGE_ROOT = path.join(os.tmpdir(), 'fremote-clipboard');
+  const MAX_RDP_STAGE_ENTRIES = 500;
+  const MAX_RDP_STAGE_TOTAL_BYTES = 30 * 1024 * 1024;
+  const WINDOWS_RESERVED_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+
+  function isLoopbackAddress(addr: string | undefined): boolean {
+    if (!addr) return false;
+    return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+  }
+
+  function sanitizeStageRelativePath(rawPath: unknown): string | null {
+    if (typeof rawPath !== 'string') return null;
+    const cleaned = rawPath.replace(/[\u0000-\u001f\u007f]/g, '').replace(/\\/g, '/').trim();
+    if (!cleaned || cleaned.length > 260) return null;
+    if (/^[a-zA-Z]:/.test(cleaned) || cleaned.startsWith('/')) return null;
+
+    const parts = cleaned.split('/').map((seg) => seg.trim().replace(/[<>:"|?*]/g, '_').replace(/[. ]+$/, ''));
+    if (parts.length === 0 || parts.length > 16) return null;
+    for (const seg of parts) {
+      if (!seg || seg === '.' || seg === '..' || seg.length > 160) return null;
+      if (WINDOWS_RESERVED_NAMES.test(seg)) return null;
+    }
+    return parts.join(path.sep);
+  }
+
+  function pruneOldRdpStageDirs() {
+    try {
+      if (!fs.existsSync(RDP_CLIPBOARD_STAGE_ROOT)) return;
+      const now = Date.now();
+      const maxAgeMs = 2 * 60 * 60 * 1000;
+      const dirs = fs
+        .readdirSync(RDP_CLIPBOARD_STAGE_ROOT, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .map((d) => {
+          const full = path.join(RDP_CLIPBOARD_STAGE_ROOT, d.name);
+          try {
+            return { full, mtime: fs.statSync(full).mtimeMs };
+          } catch {
+            return null;
+          }
+        })
+        .filter((item): item is { full: string; mtime: number } => item !== null)
+        .sort((a, b) => b.mtime - a.mtime);
+
+      dirs.forEach((item, index) => {
+        if (index >= 8 || now - item.mtime > maxAgeMs) {
+          try {
+            fs.rmSync(item.full, { recursive: true, force: true });
+          } catch {
+            // yok say (Explorer hâlâ okuyorsa atla)
+          }
+        }
+      });
+    } catch {
+      // temizlik hatası ana akışı durdurmasın
+    }
+  }
+
+  function setWindowsClipboardFileDropList(pathsToCopy: string[], listFilePath: string): Promise<void> {
+    const psScript = [
+      "$ErrorActionPreference = 'Stop'",
+      'Add-Type -AssemblyName System.Windows.Forms',
+      '$raw = [System.IO.File]::ReadAllText($env:FREMOTE_CLIP_LIST, [System.Text.Encoding]::UTF8)',
+      '$items = @($raw | ConvertFrom-Json)',
+      '$sc = New-Object System.Collections.Specialized.StringCollection',
+      'foreach ($p in $items) { $full = [string]$p; if ($full -and (Test-Path -LiteralPath $full)) { [void]$sc.Add($full) } }',
+      "if ($sc.Count -eq 0) { throw 'No staged files found' }",
+      '[System.Windows.Forms.Clipboard]::SetFileDropList($sc)',
+    ].join('; ');
+
+    fs.writeFileSync(listFilePath, JSON.stringify(pathsToCopy), 'utf8');
+
+    const runOnce = () =>
+      new Promise<void>((resolve, reject) => {
+        execFile(
+          'powershell.exe',
+          ['-NoProfile', '-STA', '-NonInteractive', '-Command', psScript],
+          {
+            env: { ...process.env, FREMOTE_CLIP_LIST: listFilePath },
+            windowsHide: true,
+            timeout: 10000,
+          },
+          (err, _stdout, stderr) => {
+            if (err) {
+              reject(new Error((stderr || err.message || 'SetFileDropList başarısız').trim()));
+            } else {
+              resolve();
+            }
+          }
+        );
+      });
+
+    return runOnce()
+      .catch(async () => {
+        await new Promise((r) => setTimeout(r, 180));
+        return runOnce();
+      })
+      .finally(() => {
+        try {
+          if (fs.existsSync(listFilePath)) fs.unlinkSync(listFilePath);
+        } catch {
+          // yok say
+        }
+      });
+  }
+
+  app.get('/api/rdp-clipboard/capabilities', (req, res) => {
+    const loopback = isLoopbackAddress(req.socket.remoteAddress);
+    res.json({
+      ok: true,
+      canStageLocalClipboard: IS_DESKTOP && process.platform === 'win32' && loopback,
+      platform: process.platform,
+    });
+  });
+
+  app.post('/api/rdp-clipboard/stage', express.json({ limit: '50mb' }), async (req, res) => {
+    if (!IS_DESKTOP || process.platform !== 'win32') {
+      res.status(501).json({
+        ok: false,
+        fallback: 'download',
+        message: 'Doğrudan işletim sistemi dosya panosu yalnızca Windows masaüstü uygulamasında kullanılabilir.',
+      });
+      return;
+    }
+    if (!isLoopbackAddress(req.socket.remoteAddress) || !isAllowedOrigin(req as unknown as http.IncomingMessage)) {
+      res.status(403).json({ ok: false, message: 'Bu uç yalnızca yerel uygulama penceresinden çağrılabilir.' });
+      return;
+    }
+
+    const entries = req.body?.entries;
+    if (!Array.isArray(entries) || entries.length === 0 || entries.length > MAX_RDP_STAGE_ENTRIES) {
+      res.status(400).json({ ok: false, message: 'Geçersiz dosya/klasör listesi.' });
+      return;
+    }
+
+    pruneOldRdpStageDirs();
+    const batchId = crypto.randomUUID();
+    const stageDir = path.resolve(RDP_CLIPBOARD_STAGE_ROOT, batchId);
+    const listFilePath = path.resolve(RDP_CLIPBOARD_STAGE_ROOT, `${batchId}.json`);
+    const topLevelNames = new Set<string>();
+    let totalBytes = 0;
+    let fileCount = 0;
+    let dirCount = 0;
+
+    try {
+      fs.mkdirSync(stageDir, { recursive: true });
+
+      for (const rawEntry of entries) {
+        const relPath = sanitizeStageRelativePath(rawEntry?.path);
+        if (!relPath) {
+          throw new Error('Güvenli olmayan dosya veya klasör yolu reddedildi.');
+        }
+        const resolved = path.resolve(stageDir, relPath);
+        if (!resolved.startsWith(stageDir + path.sep)) {
+          throw new Error('Hedef yol geçici pano klasörünün dışına çıkıyor.');
+        }
+        const topName = relPath.split(path.sep)[0];
+        if (topName) topLevelNames.add(topName);
+
+        if (rawEntry?.isDirectory) {
+          fs.mkdirSync(resolved, { recursive: true });
+          dirCount += 1;
+          continue;
+        }
+
+        const b64 = typeof rawEntry?.base64 === 'string' ? rawEntry.base64 : '';
+        const buf = b64 ? Buffer.from(b64, 'base64') : Buffer.alloc(0);
+        totalBytes += buf.byteLength;
+        if (totalBytes > MAX_RDP_STAGE_TOTAL_BYTES) {
+          throw new Error('Uzak pano dosya toplam boyutu 30 MB sınırını aşıyor.');
+        }
+
+        fs.mkdirSync(path.dirname(resolved), { recursive: true });
+        fs.writeFileSync(resolved, buf);
+        fileCount += 1;
+      }
+
+      const rootPaths = Array.from(topLevelNames)
+        .map((name) => path.resolve(stageDir, name))
+        .filter((full) => full.startsWith(stageDir + path.sep) && fs.existsSync(full));
+
+      if (rootPaths.length === 0) {
+        throw new Error('Yerel panoya aktarılacak dosya bulunamadı.');
+      }
+
+      await setWindowsClipboardFileDropList(rootPaths, listFilePath);
+      res.json({
+        ok: true,
+        rootCount: rootPaths.length,
+        fileCount,
+        dirCount,
+        totalBytes,
+      });
+    } catch (err) {
+      try {
+        if (fs.existsSync(stageDir)) fs.rmSync(stageDir, { recursive: true, force: true });
+      } catch {
+        // yok say
+      }
+      const message = err instanceof Error ? err.message : 'Dosyalar yerel panoya aktarılamadı.';
+      res.status(500).json({ ok: false, message });
     }
   });
 
