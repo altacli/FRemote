@@ -1,0 +1,5 @@
+# Tauri derleme ve yerel sidecar ikilileri
+/target
+/gen
+/binaries/*
+!/binaries/.gitkeep

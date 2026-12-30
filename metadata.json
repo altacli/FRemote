@@ -1,0 +1,6 @@
+{
+  "name": "UzakBağ",
+  "description": "Tamamen ücretsiz, açık kaynak kodlu, Türkçe destekli ve şifreli kasaya sahip sekmeli SSH ve RDP uzak bağlantı yöneticisi.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

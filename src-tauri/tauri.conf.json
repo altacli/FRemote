@@ -1,0 +1,57 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "FRemote",
+  "version": "1.0.0",
+  "identifier": "com.fremote.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:3000",
+    "beforeBuildCommand": "npm run build && npm run build:sidecar",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:*; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+      "devCsp": null,
+      "freezePrototype": false
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["appimage", "nsis", "dmg"],
+    "shortDescription": "Açık kaynak, şifreli kasalı SSH, SFTP ve RDP yöneticisi",
+    "longDescription": "FRemote; tam Türkçe klavye ve UTF-8 destekli, gömülü SFTP dosya yöneticisine, canlı IronRDP WebAssembly oturumlarına ve AES-256-GCM şifreli parola kasasına sahip taşınabilir masaüstü uzak bağlantı yöneticisidir.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png",
+      "icons/icon.ico"
+    ],
+    "externalBin": ["binaries/fremote-server"],
+    "resources": {
+      "../dist": "dist"
+    },
+    "windows": {
+      "certificateThumbprint": null,
+      "digestAlgorithm": "sha256",
+      "webviewInstallMode": {
+        "type": "skip"
+      },
+      "nsis": {
+        "languages": ["Turkish", "English"],
+        "installMode": "currentUser"
+      }
+    },
+    "linux": {
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "10.15"
+    }
+  }
+}

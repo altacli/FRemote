@@ -1,0 +1,1334 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import initIronRdp, {
+  DesktopSize,
+  DeviceEvent,
+  Extension,
+  InputTransaction,
+  IronError,
+  IronErrorKind,
+  RotationUnit,
+  SessionBuilder,
+  type ClipboardData,
+  type Session,
+} from 'ironrdp-wasm';
+import {
+  Maximize2,
+  Minimize2,
+  Play,
+  Square,
+  Download,
+  Copy,
+  Check,
+  Edit3,
+  AlertCircle,
+  Loader2,
+  ShieldAlert,
+  Activity,
+  Monitor,
+  Bookmark,
+  ClipboardPaste,
+  Paperclip,
+  UploadCloud,
+  Scan,
+  Frame,
+} from 'lucide-react';
+import type { ConnectionProfile } from '../types/connection';
+import { downloadRdpFile, generateFreeRdpCommand } from '../utils/rdpGenerator';
+import { getKeyboardLayoutOption } from '../utils/turkish';
+import {
+  getScancodeForEvent,
+  mapMouseButtonToRdp,
+  shouldSendUnicode,
+} from '../utils/scancodes';
+import {
+  buildTextClipboardData,
+  extractTextFromClipboardData,
+  formatBytesTr,
+  MAX_TRANSFER_FILE_BYTES,
+  sanitizeTransferFileName,
+} from '../utils/rdpClipboard';
+
+interface RdpSessionViewProps {
+  profile: ConnectionProfile;
+  isActiveTab: boolean;
+  autoConnect?: boolean;
+  isSaved?: boolean;
+  reconnectSignal?: number;
+  onSaveProfile?: (profile: ConnectionProfile) => void;
+  onEdit?: (profile: ConnectionProfile) => void;
+  onMarkConnected?: (profileId: string) => void;
+}
+
+type RdpState = 'idle' | 'initializing' | 'connecting' | 'connected' | 'error' | 'disconnected';
+
+interface ToastState {
+  kind: 'info' | 'ok' | 'warn';
+  text: string;
+}
+
+let wasmInitPromise: Promise<unknown> | null = null;
+function ensureIronRdpWasm() {
+  if (!wasmInitPromise) {
+    wasmInitPromise = initIronRdp({ module_or_path: '/wasm/rdp_client_bg.wasm' }).catch((err) => {
+      wasmInitPromise = null;
+      throw err;
+    });
+  }
+  return wasmInitPromise;
+}
+
+function formatIronError(err: unknown): string {
+  if (err instanceof IronError) {
+    const kind = err.kind();
+    const details = err.rdcleanpathDetails();
+    if (kind === IronErrorKind.WrongPassword) {
+      return 'Kullanıcı adı veya parola hatalı.';
+    }
+    if (kind === IronErrorKind.LogonFailure) {
+      return 'Oturum açılamadı. Windows kullanıcı adı, etki alanı (domain) ve parola bilgilerini kontrol edin.';
+    }
+    if (kind === IronErrorKind.AccessDenied) {
+      return 'Erişim reddedildi. Kullanıcının Uzak Masaüstü (RDP) yetkisi olmayabilir.';
+    }
+    if (kind === IronErrorKind.ProxyConnect) {
+      return 'Uygulama içi RDP WebSocket köprüsüne (/ws/rdp) bağlanılamadı.';
+    }
+    if (kind === IronErrorKind.RDCleanPath && details) {
+      const wsa = details.wsaErrorCode;
+      if (wsa === 10061) {
+        return 'Bağlantı reddedildi (3389). Hedef bilgisayarda Uzak Masaüstü açık olduğundan emin olun.';
+      }
+      if (wsa === 10060) {
+        return 'Bağlantı zaman aşımına uğradı. Yerel ağ IP adreslerine (192.168.x.x, 10.x.x.x) yalnızca aynı ağda çalışan kendi kurulumunuzdan erişilebilir.';
+      }
+      if (wsa === 10051 || wsa === 10065) {
+        return 'Hedef sunucuya ağ üzerinden ulaşılamadı.';
+      }
+      if (wsa === 10013) {
+        return 'Güvenlik politikası bu hedef adrese bağlantıya izin vermiyor.';
+      }
+      return `RDP köprü hatası (kod: ${details.errorCode ?? 'bilinmiyor'}${wsa ? `, WSA: ${wsa}` : ''}).`;
+    }
+    return err.backtrace().split('\n')[0] || 'RDP bağlantı hatası oluştu.';
+  }
+  if (err instanceof Error) return err.message;
+  return 'RDP bağlantısı kurulamadı.';
+}
+
+type DisplayMode = 'fit' | 'stretch' | 'actual';
+
+function toEvenDimension(value: number, min: number, max: number): number {
+  const clamped = Math.max(min, Math.min(max, Math.round(value)));
+  return clamped % 2 === 0 ? clamped : clamped - 1;
+}
+
+function measureStageSize(wrapper: HTMLDivElement | null): { width: number; height: number } {
+  const rect = wrapper?.getBoundingClientRect();
+  const isFs = Boolean(wrapper && document.fullscreenElement === wrapper);
+  const rawW =
+    rect && rect.width >= 200
+      ? rect.width
+      : isFs
+        ? Math.max(window.innerWidth || 0, window.screen?.width || 0)
+        : window.innerWidth || 1280;
+  const rawH =
+    rect && rect.height >= 150
+      ? rect.height
+      : isFs
+        ? Math.max(window.innerHeight || 0, window.screen?.height || 0)
+        : window.innerHeight || 720;
+  return {
+    width: toEvenDimension(rawW, 800, 3840),
+    height: toEvenDimension(rawH, 600, 2160),
+  };
+}
+
+function getDisplayModeLabel(mode: DisplayMode): string {
+  if (mode === 'stretch') return 'Tam Kapla';
+  if (mode === 'actual') return '1:1';
+  return 'Sığdır';
+}
+
+function getNextDisplayMode(mode: DisplayMode): DisplayMode {
+  if (mode === 'fit') return 'stretch';
+  if (mode === 'stretch') return 'actual';
+  return 'fit';
+}
+
+function isSameSize(
+  a: { width: number; height: number } | null,
+  b: { width: number; height: number } | null,
+  tolerance = 8
+): boolean {
+  if (!a || !b) return false;
+  return Math.abs(a.width - b.width) <= tolerance && Math.abs(a.height - b.height) <= tolerance;
+}
+
+export function RdpSessionView({
+  profile,
+  isActiveTab,
+  autoConnect = true,
+  isSaved = false,
+  reconnectSignal = 0,
+  onSaveProfile,
+  onEdit,
+  onMarkConnected,
+}: RdpSessionViewProps) {
+  const wrapperRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const sessionRef = useRef<Session | null>(null);
+  const autoConnectedRef = useRef(false);
+  const toastTimerRef = useRef<number | null>(null);
+  const resizeTimerRef = useRef<number | null>(null);
+  const fsRetryTimerRef = useRef<number | null>(null);
+  const resizeVerifyTimerRef = useRef<number | null>(null);
+  const connectRef = useRef<((overrideSize?: { width: number; height: number }) => Promise<void>) | null>(null);
+  const lastLocalTextRef = useRef<string>('');
+  const lastRequestedSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
+  const stateRef = useRef<RdpState>('idle');
+
+  const [state, setState] = useState<RdpState>('idle');
+  const [statusMessage, setStatusMessage] = useState<string>('Hazır');
+  const [errorDetail, setErrorDetail] = useState<string | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [displayMode, setDisplayMode] = useState<DisplayMode>('fit');
+  const [desktopSize, setDesktopSize] = useState<{ width: number; height: number } | null>(null);
+  const [stageSize, setStageSize] = useState<{ width: number; height: number } | null>(null);
+  const [copiedCmd, setCopiedCmd] = useState(false);
+  const [tcpChecking, setTcpChecking] = useState(false);
+  const [tcpNote, setTcpNote] = useState<string | null>(null);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const [toast, setToast] = useState<ToastState | null>(null);
+
+  useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
+
+  const layout = getKeyboardLayoutOption(profile.rdp?.keyboardLayout ?? 'tr-q');
+
+  const showToast = useCallback((kind: ToastState['kind'], text: string, duration = 3500) => {
+    setToast({ kind, text });
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, duration);
+  }, []);
+
+  const clearResizeTimers = useCallback(() => {
+    if (resizeTimerRef.current) {
+      window.clearTimeout(resizeTimerRef.current);
+      resizeTimerRef.current = null;
+    }
+    if (fsRetryTimerRef.current) {
+      window.clearTimeout(fsRetryTimerRef.current);
+      fsRetryTimerRef.current = null;
+    }
+    if (resizeVerifyTimerRef.current) {
+      window.clearTimeout(resizeVerifyTimerRef.current);
+      resizeVerifyTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      clearResizeTimers();
+    };
+  }, [clearResizeTimers]);
+
+  const readActiveSessionSize = useCallback((): { width: number; height: number } | null => {
+    const session = sessionRef.current;
+    if (session) {
+      try {
+        const ds = session.desktopSize();
+        try {
+          if (ds.width > 0 && ds.height > 0) {
+            return { width: ds.width, height: ds.height };
+          }
+        } finally {
+          ds.free();
+        }
+      } catch {
+        // canvas boyutuna düş
+      }
+    }
+    const canvas = canvasRef.current;
+    if (canvas && canvas.width > 0 && canvas.height > 0) {
+      return { width: canvas.width, height: canvas.height };
+    }
+    return null;
+  }, []);
+
+  // Canvas CSS boyutunu doğrudan hesaplayarak WebView2'de Sığdır / Tam Kapla / 1:1 modlarının kesin çalışmasını sağla
+  const applyCanvasDisplaySize = useCallback(() => {
+    const canvas = canvasRef.current;
+    const wrapper = wrapperRef.current;
+    if (!canvas || !wrapper || stateRef.current !== 'connected') return;
+
+    const rect = wrapper.getBoundingClientRect();
+    const boxW = Math.max(rect.width, 1);
+    const boxH = Math.max(rect.height, 1);
+    const cW = Math.max(canvas.width, 1);
+    const cH = Math.max(canvas.height, 1);
+
+    if (displayMode === 'stretch') {
+      canvas.style.width = `${Math.floor(boxW)}px`;
+      canvas.style.height = `${Math.floor(boxH)}px`;
+    } else if (displayMode === 'actual') {
+      canvas.style.width = `${cW}px`;
+      canvas.style.height = `${cH}px`;
+    } else {
+      const scale = Math.min(boxW / cW, boxH / cH);
+      canvas.style.width = `${Math.max(1, Math.floor(cW * scale))}px`;
+      canvas.style.height = `${Math.max(1, Math.floor(cH * scale))}px`;
+    }
+  }, [displayMode]);
+
+  useEffect(() => {
+    applyCanvasDisplaySize();
+  }, [applyCanvasDisplaySize, desktopSize, stageSize, isFullscreen, state, isActiveTab]);
+
+  const requestRemoteResize = useCallback(
+    (force = false, announce = false, reconnectIfIgnored = false) => {
+      const session = sessionRef.current;
+      const wrapper = wrapperRef.current;
+      if (!session || !wrapper || stateRef.current !== 'connected') return;
+
+      const next = measureStageSize(wrapper);
+      setStageSize(next);
+      const current = readActiveSessionSize();
+      const prev = lastRequestedSizeRef.current;
+
+      if (!force && isSameSize(next, current, 8) && isSameSize(next, prev, 8)) {
+        return;
+      }
+
+      if (resizeVerifyTimerRef.current) {
+        window.clearTimeout(resizeVerifyTimerRef.current);
+        resizeVerifyTimerRef.current = null;
+      }
+
+      // MS-RDPEDISP için yaklaşık 96 DPI fiziksel boyut (mm) gönder
+      const physWidth = Math.max(100, Math.round(next.width * 0.264583));
+      const physHeight = Math.max(100, Math.round(next.height * 0.264583));
+
+      let resizeDispatched = false;
+      try {
+        session.resize(next.width, next.height, 100, physWidth, physHeight);
+        lastRequestedSizeRef.current = next;
+        resizeDispatched = true;
+        if (announce) {
+          showToast('info', `Uzak çözünürlük ${next.width}×${next.height} olarak ayarlanıyor...`, 2200);
+        }
+      } catch {
+        resizeDispatched = false;
+      }
+
+      if (!reconnectIfIgnored) {
+        if (resizeDispatched) {
+          resizeVerifyTimerRef.current = window.setTimeout(() => {
+            const updated = readActiveSessionSize();
+            if (updated) {
+              setDesktopSize(updated);
+              applyCanvasDisplaySize();
+            }
+          }, 900);
+        }
+        return;
+      }
+
+      if (!resizeDispatched) {
+        showToast(
+          'info',
+          `Canlı boyut değişimi desteklenmiyor; ${next.width}×${next.height} çözünürlüğüyle yeniden bağlanılıyor...`,
+          3000
+        );
+        void connectRef.current?.(next);
+        return;
+      }
+
+      // Sunucu canlı MS-RDPEDISP boyut değişimini 1,2 sn içinde uygulamazsa yeni boyutla temiz yeniden bağlan
+      let checks = 0;
+      const pollResize = () => {
+        if (stateRef.current !== 'connected' || sessionRef.current !== session) {
+          return;
+        }
+        checks += 1;
+        const updated = readActiveSessionSize();
+        if (updated) {
+          setDesktopSize(updated);
+          applyCanvasDisplaySize();
+        }
+        if (isSameSize(updated, next, 12)) {
+          showToast('ok', `Ekran çözünürlüğü eşitlendi: ${updated!.width}×${updated!.height}`, 2800);
+          return;
+        }
+        if (checks < 5) {
+          resizeVerifyTimerRef.current = window.setTimeout(pollResize, 250);
+          return;
+        }
+        showToast(
+          'info',
+          `Sunucu canlı boyut değişimini uygulamadığı için ${next.width}×${next.height} ile yeniden bağlanılıyor...`,
+          3500
+        );
+        void connectRef.current?.(next);
+      };
+      resizeVerifyTimerRef.current = window.setTimeout(pollResize, 250);
+    },
+    [applyCanvasDisplaySize, readActiveSessionSize, showToast]
+  );
+
+  const pushTextToRemoteClipboard = useCallback(
+    async (text: string, announce = false): Promise<boolean> => {
+      const session = sessionRef.current;
+      if (!session || !text) return false;
+      try {
+        const cbData = buildTextClipboardData(text);
+        await session.onClipboardPaste(cbData);
+        lastLocalTextRef.current = text;
+        if (announce) {
+          showToast('ok', 'Pano metni uzak masaüstüne aktarıldı. Uzakta Ctrl+V ile yapıştırabilirsiniz.');
+        }
+        return true;
+      } catch {
+        if (announce) {
+          showToast('warn', 'Pano metni uzak masaüstüne aktarılamadı.');
+        }
+        return false;
+      }
+    },
+    [showToast]
+  );
+
+  // Dosyayı CLIPRDR (initiate_file_copy) üzerinden uzak masaüstü panosuna gönder
+  const sendFilesToRemoteClipboard = useCallback(
+    async (files: FileList | File[]) => {
+      const session = sessionRef.current;
+      if (!session || state !== 'connected') {
+        showToast('warn', 'Dosya göndermek için önce RDP bağlantısı kurun.');
+        return;
+      }
+
+      const fileArr = Array.from(files);
+      if (fileArr.length === 0) return;
+
+      const validFiles: Array<{ name: string; size: number; bytes: Uint8Array }> = [];
+      for (const file of fileArr) {
+        if (file.size > MAX_TRANSFER_FILE_BYTES) {
+          showToast('warn', `${file.name} 25 MB sınırını aşıyor ve atlandı.`);
+          continue;
+        }
+        const buf = await file.arrayBuffer();
+        validFiles.push({
+          name: sanitizeTransferFileName(file.name),
+          size: file.size,
+          bytes: new Uint8Array(buf),
+        });
+      }
+
+      if (validFiles.length === 0) return;
+
+      try {
+        // IronRDP CLIPRDR dosya aktarımı uzantısı (initiate_file_copy)
+        const payload = validFiles.map((f) => ({
+          name: f.name,
+          size: f.size,
+          data: f.bytes,
+        }));
+        session.invokeExtension(new Extension('initiate_file_copy', payload));
+        const totalSize = validFiles.reduce((acc, f) => acc + f.size, 0);
+        showToast(
+          'ok',
+          `${validFiles.length} dosya (${formatBytesTr(totalSize)}) uzak panoya gönderildi. Uzakta Ctrl+V ile yapıştırın.`,
+          5000
+        );
+      } catch {
+        // Yedek yol: Dosya metin ise panoya metin olarak aktar; ikili dosya için bilgi ver
+        if (
+          validFiles.length === 1 &&
+          validFiles[0].size <= 2 * 1024 * 1024 &&
+          /^(text\/|application\/(json|xml|javascript))|\.(txt|csv|log|md|json|xml|sql|ps1|bat|sh|ini|cfg|conf|yml|yaml)$/i.test(
+            validFiles[0].name
+          )
+        ) {
+          const text = new TextDecoder('utf-8').decode(validFiles[0].bytes);
+          await pushTextToRemoteClipboard(text, false);
+          showToast(
+            'info',
+            `Uzak sunucu dosya kanalını kabul etmediği için ${validFiles[0].name} içeriği metin panosuna aktarıldı.`,
+            5000
+          );
+        } else {
+          showToast(
+            'warn',
+            'Uzak Windows sunucusu bu bağlantıda doğrudan dosya panosunu (CLIPRDR dosya akışı) desteklemiyor veya devre dışı bırakmış.',
+            5500
+          );
+        }
+      }
+    },
+    [pushTextToRemoteClipboard, showToast, state]
+  );
+
+  const disconnect = useCallback(() => {
+    clearResizeTimers();
+    const active = sessionRef.current;
+    sessionRef.current = null;
+    if (active) {
+      try {
+        active.releaseAllInputs();
+        active.shutdown();
+      } catch {
+        // sessizce kapat
+      }
+      try {
+        active.free();
+      } catch {
+        // yok say
+      }
+    }
+    setState('disconnected');
+    setStatusMessage('RDP oturumu sonlandırıldı.');
+  }, [clearResizeTimers]);
+
+  const connect = useCallback(async (overrideSize?: { width: number; height: number }) => {
+    const canvas = canvasRef.current;
+    const wrapper = wrapperRef.current;
+    if (!canvas || !wrapper) return;
+
+    disconnect();
+    setErrorDetail(null);
+    setTcpNote(null);
+    setState('initializing');
+    setStatusMessage('RDP motoru (WebAssembly) hazırlanıyor...');
+
+    try {
+      await ensureIronRdpWasm();
+
+      setState('connecting');
+      setStatusMessage(`${profile.host}:${profile.port} adresine uygulama içinden bağlanılıyor...`);
+
+      // Sekme ilk açıldığında yerleşim boyutlarının oturmasını bekle
+      if (wrapper.getBoundingClientRect().width < 200 || wrapper.getBoundingClientRect().height < 150) {
+        await new Promise<void>((resolve) =>
+          window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve()))
+        );
+      }
+
+      const measured = measureStageSize(wrapper);
+      setStageSize(measured);
+      const parsedFixed =
+        !overrideSize && profile.rdp?.resolution && profile.rdp.resolution !== 'fullscreen'
+          ? profile.rdp.resolution.split('x').map(Number)
+          : null;
+      const targetWidth = overrideSize
+        ? toEvenDimension(overrideSize.width, 800, 3840)
+        : parsedFixed && parsedFixed[0] > 0
+          ? toEvenDimension(parsedFixed[0], 800, 3840)
+          : measured.width;
+      const targetHeight = overrideSize
+        ? toEvenDimension(overrideSize.height, 600, 2160)
+        : parsedFixed && parsedFixed[1] > 0
+          ? toEvenDimension(parsedFixed[1], 600, 2160)
+          : measured.height;
+
+      canvas.width = targetWidth;
+      canvas.height = targetHeight;
+      lastRequestedSizeRef.current = { width: targetWidth, height: targetHeight };
+      setDesktopSize({ width: targetWidth, height: targetHeight });
+
+      const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const proxyUrl = `${wsProtocol}//${window.location.host}/ws/rdp`;
+
+      const builder = new SessionBuilder();
+      builder.username(profile.username);
+      builder.password(profile.password || '');
+      if (profile.rdp?.domain) {
+        builder.serverDomain(profile.rdp.domain);
+      }
+      builder.destination(`${profile.host}:${profile.port}`);
+      builder.proxyAddress(proxyUrl);
+      builder.authToken('fremote-local');
+      builder.desktopSize(new DesktopSize(targetWidth, targetHeight));
+      builder.renderCanvas(canvas);
+      builder.canvasResizedCallback(() => {
+        if (canvas.width > 0 && canvas.height > 0) {
+          setDesktopSize({ width: canvas.width, height: canvas.height });
+        }
+      });
+      builder.setCursorStyleCallbackContext(canvas);
+      builder.setCursorStyleCallback(
+        (style: string, data?: string, hotspotX?: number, hotspotY?: number) => {
+          if (style === 'url' && data) {
+            canvas.style.cursor = `url(${data}) ${hotspotX ?? 0} ${hotspotY ?? 0}, auto`;
+          } else if (style === 'hidden') {
+            canvas.style.cursor = 'none';
+          } else if (style === 'default') {
+            canvas.style.cursor = 'default';
+          } else {
+            canvas.style.cursor = style || 'default';
+          }
+        }
+      );
+
+      // Uzak masaüstünde kopyalanan metni yerel panoya otomatik aktar
+      builder.remoteClipboardChangedCallback((data: ClipboardData) => {
+        const text = extractTextFromClipboardData(data);
+        if (text !== null && text !== lastLocalTextRef.current) {
+          lastLocalTextRef.current = text;
+          navigator.clipboard
+            ?.writeText(text)
+            .then(() => {
+              showToast('ok', 'Uzak masaüstünde kopyalanan metin yerel panonuza alındı.');
+            })
+            .catch(() => {
+              // Tarayıcı arka planda yazmaya izin vermeyebilir
+            });
+        }
+      });
+
+      // Uzak masaüstü yapıştırma istediğinde yerel panodan metni oku ve gönder
+      builder.forceClipboardUpdateCallback(() => {
+        if (!navigator.clipboard?.readText) return;
+        navigator.clipboard
+          .readText()
+          .then((text) => {
+            if (text && text !== lastLocalTextRef.current) {
+              void pushTextToRemoteClipboard(text, false);
+            }
+          })
+          .catch(() => {
+            // sessizce geç
+          });
+      });
+
+      // Türkçe klavye düzenini (TR-Q 0x041F / TR-F 0x1041F) oturuma bildir
+      builder.extension(new Extension('keyboard_layout', parseInt(layout.rdpHex, 16)));
+      builder.extension(new Extension('enable_credssp', true));
+
+      const session = await builder.connect();
+      sessionRef.current = session;
+      stateRef.current = 'connected';
+      const actualSize = readActiveSessionSize();
+      if (actualSize) {
+        setDesktopSize(actualSize);
+      }
+      setState('connected');
+      setStatusMessage(`Bağlı · ${profile.host}:${profile.port} · Pano Eşitleme Açık`);
+      onMarkConnected?.(profile.id);
+      canvas.focus();
+
+      session
+        .run()
+        .then((info) => {
+          const reason = info.reason();
+          if (sessionRef.current === session) {
+            sessionRef.current = null;
+            setState('disconnected');
+            setStatusMessage(reason ? `Oturum kapandı: ${reason}` : 'RDP oturumu kapandı.');
+          }
+        })
+        .catch((runErr) => {
+          if (sessionRef.current === session) {
+            sessionRef.current = null;
+            const msg = formatIronError(runErr);
+            setState('error');
+            setErrorDetail(msg);
+            setStatusMessage('Bağlantı kesildi');
+          }
+        });
+    } catch (err) {
+      const msg = formatIronError(err);
+      setState('error');
+      setErrorDetail(msg);
+      setStatusMessage('Bağlantı kurulamadı');
+    }
+  }, [disconnect, layout.rdpHex, onMarkConnected, profile, pushTextToRemoteClipboard, readActiveSessionSize, showToast]);
+
+  useEffect(() => {
+    connectRef.current = connect;
+  }, [connect]);
+
+  const lastReconnectSignalRef = useRef(reconnectSignal);
+  useEffect(() => {
+    if (reconnectSignal !== lastReconnectSignalRef.current) {
+      lastReconnectSignalRef.current = reconnectSignal;
+      if (reconnectSignal > 0) {
+        void connectRef.current?.();
+      }
+    }
+  }, [reconnectSignal]);
+
+  useEffect(() => {
+    if (autoConnect && !autoConnectedRef.current) {
+      autoConnectedRef.current = true;
+      void connect();
+    }
+    return () => {
+      disconnect();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [profile.id]);
+
+  // Tarayıcı yerel paste olayını yakala (kelime veya Explorer'dan kopyalanan dosya!)
+  useEffect(() => {
+    if (!isActiveTab || state !== 'connected') return;
+
+    const handleNativePaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
+        return;
+      }
+
+      const files = e.clipboardData?.files;
+      if (files && files.length > 0) {
+        e.preventDefault();
+        void sendFilesToRemoteClipboard(files);
+        return;
+      }
+
+      const text = e.clipboardData?.getData('text/plain');
+      if (text) {
+        e.preventDefault();
+        void pushTextToRemoteClipboard(text, false).then((ok) => {
+          if (ok) {
+            // Metin aktarıldıktan sonra uzak uygulamaya Ctrl+V tuş kombinasyonunu gönder
+            sendTransaction((tx) => {
+              tx.addEvent(DeviceEvent.keyPressed(0x1d));
+              tx.addEvent(DeviceEvent.keyPressed(0x2f));
+              tx.addEvent(DeviceEvent.keyReleased(0x2f));
+              tx.addEvent(DeviceEvent.keyReleased(0x1d));
+            });
+          }
+        });
+      }
+    };
+
+    window.addEventListener('paste', handleNativePaste);
+    return () => window.removeEventListener('paste', handleNativePaste);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isActiveTab, state, pushTextToRemoteClipboard, sendFilesToRemoteClipboard]);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      const fs = Boolean(document.fullscreenElement === wrapperRef.current);
+      setIsFullscreen(fs);
+      if (wrapperRef.current) {
+        setStageSize(measureStageSize(wrapperRef.current));
+      }
+      if (stateRef.current !== 'connected') return;
+      if (resizeTimerRef.current) window.clearTimeout(resizeTimerRef.current);
+      if (fsRetryTimerRef.current) window.clearTimeout(fsRetryTimerRef.current);
+      // Tam ekran geçiş animasyonu tamamlandıktan sonra uzak masaüstü boyutunu eşitle
+      resizeTimerRef.current = window.setTimeout(() => {
+        requestRemoteResize(true, false, false);
+      }, 150);
+      fsRetryTimerRef.current = window.setTimeout(() => {
+        requestRemoteResize(false, false, false);
+      }, 500);
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, [requestRemoteResize]);
+
+  // Pencere boyutu veya sol panel değiştiğinde dinamik görünüm boyutunu ve RDP çözünürlüğünü takip et
+  useEffect(() => {
+    const wrapper = wrapperRef.current;
+    if (!wrapper || typeof ResizeObserver === 'undefined') return;
+
+    const observer = new ResizeObserver(() => {
+      const next = measureStageSize(wrapper);
+      setStageSize(next);
+      applyCanvasDisplaySize();
+      if (stateRef.current !== 'connected' || !isActiveTab) return;
+      if ((profile.rdp?.resolution ?? 'fullscreen') !== 'fullscreen') return;
+      if (resizeTimerRef.current) window.clearTimeout(resizeTimerRef.current);
+      resizeTimerRef.current = window.setTimeout(() => {
+        requestRemoteResize(false, false, false);
+      }, 320);
+    });
+    observer.observe(wrapper);
+    return () => {
+      observer.disconnect();
+    };
+  }, [applyCanvasDisplaySize, isActiveTab, profile.rdp?.resolution, requestRemoteResize]);
+
+  useEffect(() => {
+    if (isActiveTab && state === 'connected') {
+      canvasRef.current?.focus();
+    }
+  }, [isActiveTab, state]);
+
+  const sendTransaction = (build: (tx: InputTransaction) => void) => {
+    const session = sessionRef.current;
+    if (!session || state !== 'connected') return;
+    const tx = new InputTransaction();
+    try {
+      build(tx);
+      session.applyInputs(tx);
+    } finally {
+      tx.free();
+    }
+  };
+
+  const getCanvasCoords = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return { x: 0, y: 0 };
+    const rect = canvas.getBoundingClientRect();
+    const canvasW = Math.max(canvas.width, 1);
+    const canvasH = Math.max(canvas.height, 1);
+    const relX = (e.clientX - rect.left) / Math.max(rect.width, 1);
+    const relY = (e.clientY - rect.top) / Math.max(rect.height, 1);
+    return {
+      x: Math.max(0, Math.min(canvasW - 1, Math.round(relX * canvasW))),
+      y: Math.max(0, Math.min(canvasH - 1, Math.round(relY * canvasH))),
+    };
+  };
+
+  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (state !== 'connected') return;
+    const { x, y } = getCanvasCoords(e);
+    sendTransaction((tx) => tx.addEvent(DeviceEvent.mouseMove(x, y)));
+  };
+
+  const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (state !== 'connected') return;
+    e.preventDefault();
+    canvasRef.current?.focus();
+    const { x, y } = getCanvasCoords(e);
+    const btn = mapMouseButtonToRdp(e.button);
+    sendTransaction((tx) => {
+      tx.addEvent(DeviceEvent.mouseMove(x, y));
+      tx.addEvent(DeviceEvent.mouseButtonPressed(btn));
+    });
+  };
+
+  const handleMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (state !== 'connected') return;
+    e.preventDefault();
+    const btn = mapMouseButtonToRdp(e.button);
+    sendTransaction((tx) => tx.addEvent(DeviceEvent.mouseButtonReleased(btn)));
+  };
+
+  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    if (state !== 'connected') return;
+    e.preventDefault();
+    const vertical = Math.abs(e.deltaY) >= Math.abs(e.deltaX);
+    const amount = Math.round(vertical ? -e.deltaY : e.deltaX);
+    if (amount !== 0) {
+      sendTransaction((tx) =>
+        tx.addEvent(DeviceEvent.wheelRotations(vertical, amount, RotationUnit.Pixel))
+      );
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+    if (state !== 'connected') return;
+
+    // Ctrl+V / Cmd+V sırasında yerel panoyu önceden uzak masaüstüne aktar
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+      e.preventDefault();
+      e.stopPropagation();
+      const sendCtrlVKeys = () => {
+        sendTransaction((tx) => {
+          tx.addEvent(DeviceEvent.keyPressed(0x1d));
+          tx.addEvent(DeviceEvent.keyPressed(0x2f));
+          tx.addEvent(DeviceEvent.keyReleased(0x2f));
+          tx.addEvent(DeviceEvent.keyReleased(0x1d));
+        });
+      };
+
+      if (navigator.clipboard?.readText) {
+        navigator.clipboard
+          .readText()
+          .then(async (text) => {
+            if (text) {
+              await pushTextToRemoteClipboard(text, false);
+            }
+            sendCtrlVKeys();
+          })
+          .catch(() => {
+            sendCtrlVKeys();
+          });
+      } else {
+        sendCtrlVKeys();
+      }
+      return;
+    }
+
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (shouldSendUnicode(e.nativeEvent)) {
+      sendTransaction((tx) => tx.addEvent(DeviceEvent.unicodePressed(e.key)));
+      return;
+    }
+
+    const scancode = getScancodeForEvent(e.nativeEvent);
+    if (scancode !== undefined) {
+      sendTransaction((tx) => tx.addEvent(DeviceEvent.keyPressed(scancode)));
+    }
+  };
+
+  const handleKeyUp = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
+    if (state !== 'connected') return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+      e.preventDefault();
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (shouldSendUnicode(e.nativeEvent)) {
+      sendTransaction((tx) => tx.addEvent(DeviceEvent.unicodeReleased(e.key)));
+      return;
+    }
+
+    const scancode = getScancodeForEvent(e.nativeEvent);
+    if (scancode !== undefined) {
+      sendTransaction((tx) => tx.addEvent(DeviceEvent.keyReleased(scancode)));
+    }
+  };
+
+  const handlePushClipboardClick = async () => {
+    if (state !== 'connected') {
+      showToast('warn', 'Pano göndermek için önce RDP bağlantısı kurun.');
+      return;
+    }
+    if (!navigator.clipboard?.readText) {
+      showToast('warn', 'Tarayıcınız doğrudan pano okumayı desteklemiyor.');
+      return;
+    }
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!text) {
+        showToast('info', 'Yerel panonuzda yapıştırılacak metin bulunamadı.');
+        return;
+      }
+      await pushTextToRemoteClipboard(text, true);
+      canvasRef.current?.focus();
+    } catch {
+      showToast('warn', 'Tarayıcı pano okuma izni vermedi. Uzak ekrana tıklayıp doğrudan Ctrl+V kullanabilirsiniz.');
+    }
+  };
+
+  const handleDragOver = (e: React.DragEvent) => {
+    if (state !== 'connected') return;
+    e.preventDefault();
+    if (!isDraggingFile) setIsDraggingFile(true);
+  };
+
+  const handleDragLeave = (e: React.DragEvent) => {
+    if (e.currentTarget === e.target) {
+      setIsDraggingFile(false);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    setIsDraggingFile(false);
+    if (state !== 'connected') return;
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      void sendFilesToRemoteClipboard(e.dataTransfer.files);
+    }
+  };
+
+  const handleSendCtrlAltDel = () => {
+    sendTransaction((tx) => {
+      tx.addEvent(DeviceEvent.keyPressed(0x1d));
+      tx.addEvent(DeviceEvent.keyPressed(0x38));
+      tx.addEvent(DeviceEvent.keyPressed(0xe053));
+      tx.addEvent(DeviceEvent.keyReleased(0xe053));
+      tx.addEvent(DeviceEvent.keyReleased(0x38));
+      tx.addEvent(DeviceEvent.keyReleased(0x1d));
+    });
+    canvasRef.current?.focus();
+  };
+
+  const toggleFullscreen = async () => {
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else if (wrapperRef.current) {
+        await wrapperRef.current.requestFullscreen();
+      }
+    } catch {
+      // yok say
+    }
+  };
+
+  const handleCopyFreeRdp = async () => {
+    try {
+      await navigator.clipboard.writeText(generateFreeRdpCommand(profile));
+      setCopiedCmd(true);
+      setTimeout(() => setCopiedCmd(false), 1800);
+    } catch {
+      // yok say
+    }
+  };
+
+  const handlePortTest = async () => {
+    setTcpChecking(true);
+    setTcpNote(null);
+    try {
+      const res = await fetch('/api/test-tcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ host: profile.host, port: profile.port }),
+      });
+      const data = (await res.json()) as { message?: string };
+      setTcpNote(data.message || 'Kontrol tamamlandı.');
+    } catch {
+      setTcpNote('Port testi servisine ulaşılamadı.');
+    } finally {
+      setTcpChecking(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col h-full bg-slate-950">
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files && e.target.files.length > 0) {
+            void sendFilesToRemoteClipboard(e.target.files);
+          }
+          e.target.value = '';
+        }}
+      />
+
+      {/* Kompakt Oturum Araç Çubuğu */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 shrink-0">
+        <div className="min-w-0">
+          <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+            {profile.name}
+          </div>
+          <div className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
+            RDP · {profile.username}@{profile.host}:{profile.port} · {layout.label}
+            {desktopSize ? ` · ${desktopSize.width}×${desktopSize.height}` : ''}
+            {state === 'connected' && desktopSize && stageSize && !isSameSize(desktopSize, stageSize, 16)
+              ? ` (pencere: ${stageSize.width}×${stageSize.height})`
+              : ''}{' '}
+            · {statusMessage}
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {state === 'connected' || state === 'connecting' || state === 'initializing' ? (
+            <button
+              type="button"
+              onClick={disconnect}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-red-600 hover:bg-red-700 text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Square className="w-3.5 h-3.5" />
+              <span>Bağlantıyı Kes</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void connect()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Play className="w-3.5 h-3.5" />
+              <span>{state === 'error' || state === 'disconnected' ? 'Yeniden Bağlan' : 'Bağlan'}</span>
+            </button>
+          )}
+
+          {state === 'connected' && (
+            <>
+              <button
+                type="button"
+                onClick={() => void handlePushClipboardClick()}
+                title="Yerel panodaki metni uzak masaüstüne aktar"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <ClipboardPaste className="w-3.5 h-3.5" />
+                <span>Pano Gönder</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                title="Dosya seçip uzak masaüstü panosuna gönder (veya sürükleyip bırak)"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Paperclip className="w-3.5 h-3.5" />
+                <span>Dosya Gönder</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleSendCtrlAltDel}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <ShieldAlert className="w-3.5 h-3.5" />
+                <span>Ctrl+Alt+Del</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const nextMode = getNextDisplayMode(displayMode);
+                  setDisplayMode(nextMode);
+                  showToast(
+                    'info',
+                    nextMode === 'stretch'
+                      ? 'Tam Kapla modu: Ekran boşluksuz olarak pencereyi doldurur.'
+                      : nextMode === 'actual'
+                        ? '1:1 modu: Uzak masaüstü gerçek piksel boyutunda gösterilir.'
+                        : 'Sığdır modu: En-boy oranı korunarak pencereye sığdırılır.',
+                    2200
+                  );
+                }}
+                title="Görünüm modunu değiştir: Sığdır / Tam Kapla / 1:1"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Frame className="w-3.5 h-3.5" />
+                <span>{getDisplayModeLabel(displayMode)}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => requestRemoteResize(true, true, true)}
+                title="Uzak Windows çözünürlüğünü bu pencere boyutuna eşitle (gerekirse yeni boyutla yeniden bağlanır)"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Scan className="w-3.5 h-3.5" />
+                <span>Boyutu Eşitle</span>
+              </button>
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={() => void handlePortTest()}
+            disabled={tcpChecking}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+          >
+            <Activity className="w-3.5 h-3.5" />
+            <span>{tcpChecking ? 'Test...' : 'Port Testi'}</span>
+          </button>
+
+          {!isSaved && onSaveProfile && (
+            <button
+              type="button"
+              onClick={() => onSaveProfile(profile)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Bookmark className="w-3.5 h-3.5" />
+              <span>Kaydet</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => void toggleFullscreen()}
+            aria-label={isFullscreen ? 'Tam ekrandan çık' : 'Tam ekran'}
+            title={isFullscreen ? 'Tam ekrandan çık' : 'Tam ekran'}
+            className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer"
+          >
+            {isFullscreen ? (
+              <Minimize2 className="w-3.5 h-3.5" />
+            ) : (
+              <Maximize2 className="w-3.5 h-3.5" />
+            )}
+          </button>
+
+          {onEdit && isSaved && (
+            <button
+              type="button"
+              onClick={() => onEdit(profile)}
+              aria-label="Bağlantıyı düzenle"
+              className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer"
+            >
+              <Edit3 className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Canlı RDP Canvas Ekranı + Sürükle-Bırak */}
+      <div
+        ref={wrapperRef}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+        className={`flex-1 min-h-0 relative flex bg-slate-950 ${
+          displayMode === 'actual' ? 'overflow-auto' : 'overflow-hidden'
+        }`}
+      >
+        <canvas
+          ref={canvasRef}
+          data-rdp-canvas={profile.id}
+          data-rdp-name={profile.name}
+          tabIndex={0}
+          onMouseMove={handleMouseMove}
+          onMouseDown={handleMouseDown}
+          onMouseUp={handleMouseUp}
+          onWheel={handleWheel}
+          onKeyDown={handleKeyDown}
+          onKeyUp={handleKeyUp}
+          onContextMenu={(e) => e.preventDefault()}
+          className={`m-auto shrink-0 outline-none cursor-crosshair ${
+            state === 'connected' ? 'block' : 'hidden'
+          }`}
+        />
+
+        {/* Tam ekran modunda üst kenar hızlı kontrol çubuğu */}
+        {isFullscreen && state === 'connected' && (
+          <div className="fixed top-0 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1.5 px-3 py-1.5 rounded-b-lg bg-slate-900/90 border-x border-b border-slate-700/80 text-slate-100 text-xs shadow-lg opacity-25 hover:opacity-100 focus-within:opacity-100 transition-opacity">
+            <span className="font-mono tabular-nums text-[11px] text-slate-300 pr-1 border-r border-slate-700 whitespace-nowrap">
+              {profile.name}
+              {desktopSize ? ` · ${desktopSize.width}×${desktopSize.height}` : ''}
+            </span>
+            <button
+              type="button"
+              onClick={() => requestRemoteResize(true, true, true)}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+            >
+              <Scan className="w-3.5 h-3.5" />
+              <span>Boyutu Eşitle</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setDisplayMode((prev) => getNextDisplayMode(prev))}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+            >
+              <Frame className="w-3.5 h-3.5" />
+              <span>{getDisplayModeLabel(displayMode)}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleSendCtrlAltDel}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+            >
+              <ShieldAlert className="w-3.5 h-3.5" />
+              <span>Ctrl+Alt+Del</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void toggleFullscreen()}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 whitespace-nowrap cursor-pointer"
+            >
+              <Minimize2 className="w-3.5 h-3.5" />
+              <span>Çık</span>
+            </button>
+          </div>
+        )}
+
+        {/* Sürükle-bırak kaplaması */}
+        {isDraggingFile && state === 'connected' && (
+          <div className="absolute inset-0 z-20 bg-blue-950/75 border-2 border-dashed border-blue-400 flex flex-col items-center justify-center gap-3 text-white pointer-events-none">
+            <UploadCloud className="w-10 h-10 text-blue-300" />
+            <p className="text-sm font-semibold">
+              Dosyayı uzak masaüstü panosuna göndermek için bırakın
+            </p>
+            <p className="text-xs text-blue-200">
+              Ardından uzak Windows ekranında Ctrl+V ile yapıştırabilirsiniz
+            </p>
+          </div>
+        )}
+
+        {/* Bildirim mesajı */}
+        {toast && (
+          <div
+            className={`absolute bottom-4 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-lg text-xs font-medium border shadow-lg max-w-md text-center ${
+              toast.kind === 'ok'
+                ? 'bg-emerald-950/95 border-emerald-700 text-emerald-100'
+                : toast.kind === 'warn'
+                  ? 'bg-amber-950/95 border-amber-700 text-amber-100'
+                  : 'bg-slate-900/95 border-slate-700 text-slate-100'
+            }`}
+          >
+            {toast.text}
+          </div>
+        )}
+
+        {(state === 'initializing' || state === 'connecting') && (
+          <div className="text-center px-6 max-w-md space-y-3 text-slate-200">
+            <Loader2 className="w-8 h-8 mx-auto animate-spin text-blue-400" />
+            <p className="text-sm font-semibold">{statusMessage}</p>
+            <p className="text-xs text-slate-400">
+              IronRDP WebAssembly motoru ile uygulama içi doğrudan RDP oturumu açılıyor.
+            </p>
+          </div>
+        )}
+
+        {(state === 'idle' || state === 'disconnected' || state === 'error') && (
+          <div className="max-w-lg w-full mx-4 bg-slate-900 border border-slate-800 rounded-xl p-6 text-slate-100 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-lg bg-slate-800 flex items-center justify-center shrink-0">
+                {state === 'error' ? (
+                  <AlertCircle className="w-5 h-5 text-amber-400" />
+                ) : (
+                  <Monitor className="w-5 h-5 text-blue-400" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold">
+                  {state === 'error'
+                    ? 'Uygulama İçi RDP Bağlantısı Kurulamadı'
+                    : state === 'disconnected'
+                      ? 'RDP Oturumu Kapandı'
+                      : 'Uygulama İçi RDP Oturumu'}
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-slate-300">
+                  {errorDetail ||
+                    tcpNote ||
+                    `${profile.host}:${profile.port} adresine doğrudan uygulama içinden bağlanmak için “Bağlan” düğmesine tıklayın.`}
+                </p>
+              </div>
+            </div>
+
+            {tcpNote && errorDetail && (
+              <p className="text-xs text-amber-300 bg-amber-950/40 border border-amber-900/60 px-3 py-2 rounded-lg">
+                {tcpNote}
+              </p>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => void connect()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5" />
+                <span>Tekrar Bağlan</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => downloadRdpFile(profile)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-700 hover:bg-slate-800 text-slate-200 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>.rdp İndir</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleCopyFreeRdp()}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-700 hover:bg-slate-800 text-slate-200 cursor-pointer"
+              >
+                {copiedCmd ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+                <span>{copiedCmd ? 'Kopyalandı' : 'FreeRDP Komutu'}</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
