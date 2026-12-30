@@ -8,8 +8,6 @@ import initIronRdp, {
   IronErrorKind,
   RotationUnit,
   SessionBuilder,
-  setup as setupIronRdpLog,
-  type ClipboardData,
   type Session,
 } from 'ironrdp-wasm';
 import {
@@ -41,70 +39,8 @@ import {
   mapMouseButtonToRdp,
   shouldSendUnicode,
 } from '../utils/scancodes';
-import {
-  buildStoredZip,
-  buildTextClipboardData,
-  copyTextWithExecCommandFallback,
-  decodeFileSizeUint64LE,
-  encodeFileSizeUint64LE,
-  extractFilesFromDataTransfer,
-  extractTextFromClipboardData,
-  FILECONTENTS_RANGE,
-  FILECONTENTS_SIZE,
-  formatBytesTr,
-  MAX_REMOTE_STAGE_TOTAL_BYTES,
-  MAX_TRANSFER_FILE_BYTES,
-  normalizeToUint8Array,
-  REMOTE_CLIPBOARD_CHUNK_BYTES,
-  sanitizeRelativeTransferPath,
-  sanitizeTransferFileName,
-  triggerBrowserDownload,
-  uint8ArrayToBase64,
-} from '../utils/rdpClipboard';
-
-interface StagedLocalFile {
-  name: string;
-  size: number;
-  lastModified: number;
-  bytes: Uint8Array;
-}
-
-interface RemoteClipboardFileEntry {
-  index: number;
-  name: string;
-  path: string;
-  size: number;
-  lastModified: number;
-  isDirectory: boolean;
-}
-
-interface DownloadedRemoteEntry {
-  name: string;
-  path: string;
-  isDirectory: boolean;
-  lastModified: number;
-  bytes?: Uint8Array;
-}
-
-interface PendingRemoteContentRequest {
-  resolve: (data: Uint8Array) => void;
-  reject: (err: Error) => void;
-  timer: number;
-}
-
-interface RemoteFileContentsRequest {
-  streamId?: number;
-  stream_id?: number;
-  index?: number;
-  fileIndex?: number;
-  file_index?: number;
-  flags: number;
-  position?: number | bigint;
-  size?: number;
-  requestedSize?: number;
-  cbRequested?: number;
-  dataId?: number;
-}
+import { extractFilesFromDataTransfer } from '../utils/rdpClipboard';
+import { useRdpClipboard, type ClipboardToastKind } from '../hooks/useRdpClipboard';
 
 interface RdpSessionViewProps {
   profile: ConnectionProfile;
@@ -120,78 +56,17 @@ interface RdpSessionViewProps {
 type RdpState = 'idle' | 'initializing' | 'connecting' | 'connected' | 'error' | 'disconnected';
 
 interface ToastState {
-  kind: 'info' | 'ok' | 'warn';
+  kind: ClipboardToastKind;
   text: string;
-}
-
-type IronRdpLogListener = (message: string) => void;
-const ironRdpLogListeners = new Set<IronRdpLogListener>();
-let consoleHookInstalled = false;
-
-function installIronRdpConsoleHook() {
-  if (consoleHookInstalled) return;
-  consoleHookInstalled = true;
-  const wrap = (level: 'info' | 'warn' | 'error') => {
-    const orig = console[level].bind(console);
-    console[level] = (...args: unknown[]) => {
-      try {
-        if (ironRdpLogListeners.size > 0) {
-          const text = args
-            .map((arg) => (typeof arg === 'string' ? arg : arg instanceof Error ? arg.message : ''))
-            .filter(Boolean)
-            .join(' ');
-          if (text && /cliprdr|fileclip|file list|skipping file|filegroupdescriptor|format list|format_list|clipboard/i.test(text)) {
-            ironRdpLogListeners.forEach((listener) => listener(text));
-          }
-        }
-      } catch {
-        // log dinleme hatası ana akışı etkilemesin
-      }
-      orig(...args);
-    };
-  };
-  wrap('info');
-  wrap('warn');
-  wrap('error');
-}
-
-function describeCliprdrFailure(rawMessage: string): string {
-  const lower = rawMessage.toLowerCase();
-  if (lower.includes('cb_stream_fileclip_enabled not negotiated')) {
-    return 'Uzak Windows sunucusu dosya panosu akışını (CB_STREAM_FILECLIP_ENABLED) kabul etmedi. Sunucudaki RDP pano/sürücü ilkesini kontrol edin.';
-  }
-  if (lower.includes('not in ready state')) {
-    return 'Uzak pano kanalı (CLIPRDR) henüz hazır değil. Birkaç saniye sonra tekrar deneyin.';
-  }
-  if (lower.includes('absolute path')) {
-    return 'Uzak sunucu mutlak dosya yolunu reddetti (CB_FILECLIP_NO_FILE_PATHS).';
-  }
-  if (lower.includes('exceeding maximum length') || lower.includes('259 character')) {
-    return 'Dosya adı Windows 259 karakter sınırını aşıyor.';
-  }
-  if (lower.includes('empty name') || lower.includes('invalid metadata')) {
-    return 'Dosya bilgisi uzak RDP pano doğrulamasından geçemedi.';
-  }
-  return `Dosya panoya gönderilemedi: ${rawMessage.slice(0, 180)}`;
 }
 
 let wasmInitPromise: Promise<unknown> | null = null;
 function ensureIronRdpWasm() {
   if (!wasmInitPromise) {
-    wasmInitPromise = initIronRdp({ module_or_path: '/wasm/rdp_client_bg.wasm' })
-      .then((mod) => {
-        installIronRdpConsoleHook();
-        try {
-          setupIronRdpLog('info');
-        } catch {
-          // setup aynı oturumda ikinci kez çağrılırsa yok say
-        }
-        return mod;
-      })
-      .catch((err) => {
-        wasmInitPromise = null;
-        throw err;
-      });
+    wasmInitPromise = initIronRdp({ module_or_path: '/wasm/rdp_client_bg.wasm' }).catch((err) => {
+      wasmInitPromise = null;
+      throw err;
+    });
   }
   return wasmInitPromise;
 }
@@ -303,32 +178,10 @@ export function RdpSessionView({
   const fsRetryTimerRef = useRef<number | null>(null);
   const resizeVerifyTimerRef = useRef<number | null>(null);
   const connectRef = useRef<((overrideSize?: { width: number; height: number }) => Promise<void>) | null>(null);
-  const lastLocalTextRef = useRef<string>('');
   const lastRequestedSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
   const lastAutoReconnectSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
   const stateRef = useRef<RdpState>('idle');
-  const stagedFilesRef = useRef<StagedLocalFile[]>([]);
-  const stagedFilesAtRef = useRef<number>(0);
-  const fileClipUnsupportedRef = useRef<boolean>(false);
-  const lastCliprdrWarningRef = useRef<string | null>(null);
-  const formatListAckRef = useRef<'ok' | 'rejected' | null>(null);
-  const pendingAutoPasteRef = useRef(false);
-  const autoPasteTimerRef = useRef<number | null>(null);
-  const autoPasteCheckTimerRef = useRef<number | null>(null);
-  const ctrlVFallbackTimerRef = useRef<number | null>(null);
-  const fileRequestSeenRef = useRef(false);
-  const lastCompletedToastRef = useRef<{ name: string; at: number }>({ name: '', at: 0 });
-  const canStageLocalClipboardRef = useRef<boolean | null>(null);
-  const capabilitiesPromiseRef = useRef<Promise<boolean> | null>(null);
-  const lastRemoteTextRef = useRef<{ text: string; at: number }>({ text: '', at: 0 });
-  const remoteClipboardFilesRef = useRef<RemoteClipboardFileEntry[]>([]);
-  const remoteClipboardVersionRef = useRef<number>(0);
-  const remotePullTimerRef = useRef<number | null>(null);
-  const isPullingRemoteFilesRef = useRef<boolean>(false);
-  const nextStreamIdRef = useRef<number>(1);
-  const activeRemoteLockIdRef = useRef<number | null>(null);
-  const pendingRemoteResponsesRef = useRef<Map<number, PendingRemoteContentRequest>>(new Map());
-  const cachedDownloadedRef = useRef<{ version: number; entries: DownloadedRemoteEntry[] } | null>(null);
+  const isConnectedRef = useRef<boolean>(false);
 
   const [state, setState] = useState<RdpState>('idle');
   const [statusMessage, setStatusMessage] = useState<string>('Hazır');
@@ -341,13 +194,11 @@ export function RdpSessionView({
   const [tcpChecking, setTcpChecking] = useState(false);
   const [tcpNote, setTcpNote] = useState<string | null>(null);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
-  const [remoteClipboardCount, setRemoteClipboardCount] = useState(0);
-  const [isPullingRemoteFiles, setIsPullingRemoteFiles] = useState(false);
-  const [remoteStageReady, setRemoteStageReady] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
 
   useEffect(() => {
     stateRef.current = state;
+    isConnectedRef.current = state === 'connected';
   }, [state]);
 
   const layout = getKeyboardLayoutOption(profile.rdp?.keyboardLayout ?? 'tr-q');
@@ -378,85 +229,12 @@ export function RdpSessionView({
     }
   }, []);
 
-  const clearClipboardTimers = useCallback(() => {
-    if (autoPasteTimerRef.current) {
-      window.clearTimeout(autoPasteTimerRef.current);
-      autoPasteTimerRef.current = null;
-    }
-    if (autoPasteCheckTimerRef.current) {
-      window.clearTimeout(autoPasteCheckTimerRef.current);
-      autoPasteCheckTimerRef.current = null;
-    }
-    if (ctrlVFallbackTimerRef.current) {
-      window.clearTimeout(ctrlVFallbackTimerRef.current);
-      ctrlVFallbackTimerRef.current = null;
-    }
-    pendingAutoPasteRef.current = false;
-  }, []);
-
-  const clearPendingRemoteRequests = useCallback((reason = 'RDP oturumu kapandı.') => {
-    if (remotePullTimerRef.current) {
-      window.clearTimeout(remotePullTimerRef.current);
-      remotePullTimerRef.current = null;
-    }
-    const map = pendingRemoteResponsesRef.current;
-    map.forEach((pending) => {
-      window.clearTimeout(pending.timer);
-      pending.reject(new Error(reason));
-    });
-    map.clear();
-  }, []);
-
-  const ensureClipboardCapabilities = useCallback((): Promise<boolean> => {
-    if (canStageLocalClipboardRef.current !== null) {
-      return Promise.resolve(canStageLocalClipboardRef.current);
-    }
-    if (!capabilitiesPromiseRef.current) {
-      capabilitiesPromiseRef.current = fetch('/api/rdp-clipboard/capabilities')
-        .then((res) => (res.ok ? res.json() : null))
-        .then((data: { canStageLocalClipboard?: boolean } | null) => {
-          const ok = Boolean(data?.canStageLocalClipboard);
-          canStageLocalClipboardRef.current = ok;
-          return ok;
-        })
-        .catch(() => {
-          canStageLocalClipboardRef.current = false;
-          return false;
-        });
-    }
-    return capabilitiesPromiseRef.current;
-  }, []);
-
   useEffect(() => {
-    void ensureClipboardCapabilities();
-  }, [ensureClipboardCapabilities]);
-
-  useEffect(() => {
-    const onCliprdrLog: IronRdpLogListener = (msg) => {
-      const lower = msg.toLowerCase();
-      if (lower.includes('cb_stream_fileclip_enabled not negotiated')) {
-        fileClipUnsupportedRef.current = true;
-        lastCliprdrWarningRef.current = msg;
-        return;
-      }
-      if (
-        lower.includes('skipping file') ||
-        lower.includes('file list validation completed with warnings') ||
-        lower.includes('not in ready state') ||
-        lower.includes('rejecting file')
-      ) {
-        lastCliprdrWarningRef.current = msg;
-      }
-    };
-    ironRdpLogListeners.add(onCliprdrLog);
     return () => {
-      ironRdpLogListeners.delete(onCliprdrLog);
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
       clearResizeTimers();
-      clearClipboardTimers();
-      clearPendingRemoteRequests('RDP sekmesi kapatıldı.');
     };
-  }, [clearClipboardTimers, clearPendingRemoteRequests, clearResizeTimers]);
+  }, [clearResizeTimers]);
 
   const readActiveSessionSize = useCallback((): { width: number; height: number } | null => {
     const session = sessionRef.current;
@@ -612,30 +390,6 @@ export function RdpSessionView({
     [applyCanvasDisplaySize, readActiveSessionSize, showToast]
   );
 
-  const pushTextToRemoteClipboard = useCallback(
-    async (text: string, announce = false): Promise<boolean> => {
-      const session = sessionRef.current;
-      if (!session || !text) return false;
-      try {
-        stagedFilesRef.current = [];
-        stagedFilesAtRef.current = 0;
-        const cbData = buildTextClipboardData(text);
-        await session.onClipboardPaste(cbData);
-        lastLocalTextRef.current = text;
-        if (announce) {
-          showToast('ok', 'Pano metni uzak masaüstüne aktarıldı. Uzakta Ctrl+V ile yapıştırabilirsiniz.');
-        }
-        return true;
-      } catch {
-        if (announce) {
-          showToast('warn', 'Pano metni uzak masaüstüne aktarılamadı.');
-        }
-        return false;
-      }
-    },
-    [showToast]
-  );
-
   const sendTransaction = useCallback((build: (tx: InputTransaction) => void) => {
     const session = sessionRef.current;
     if (!session || stateRef.current !== 'connected') return;
@@ -657,505 +411,17 @@ export function RdpSessionView({
     });
   }, [sendTransaction]);
 
-  const flushPendingAutoPaste = useCallback(() => {
-    if (autoPasteTimerRef.current) {
-      window.clearTimeout(autoPasteTimerRef.current);
-      autoPasteTimerRef.current = null;
-    }
-    if (!pendingAutoPasteRef.current) return;
-    pendingAutoPasteRef.current = false;
-    sendCtrlVKeys();
-  }, [sendCtrlVKeys]);
-
-  // Dosyayı CLIPRDR (initiate_file_copy + gecikmeli submit_file_contents) üzerinden uzak masaüstüne aktar
-  const sendFilesToRemoteClipboard = useCallback(
-    async (files: FileList | File[], autoPasteAfter = false) => {
-      const session = sessionRef.current;
-      if (!session || stateRef.current !== 'connected') {
-        showToast('warn', 'Dosya göndermek için önce RDP bağlantısı kurun.');
-        return;
-      }
-
-      const fileArr = Array.from(files);
-      if (fileArr.length === 0) return;
-
-      const validFiles: StagedLocalFile[] = [];
-      for (const file of fileArr) {
-        if (file.size > MAX_TRANSFER_FILE_BYTES) {
-          showToast('warn', `${file.name} 25 MB sınırını aşıyor ve atlandı.`);
-          continue;
-        }
-        const buf = await file.arrayBuffer();
-        validFiles.push({
-          name: sanitizeTransferFileName(file.name),
-          size: Math.max(0, Math.trunc(file.size)),
-          lastModified: Math.trunc(file.lastModified || Date.now()),
-          bytes: new Uint8Array(buf),
-        });
-      }
-
-      if (validFiles.length === 0) return;
-
-      if (fileClipUnsupportedRef.current) {
-        showToast(
-          'warn',
-          'Uzak Windows sunucusu bu oturumda dosya panosu akışını (CB_STREAM_FILECLIP_ENABLED) desteklemiyor veya devre dışı bırakmış.',
-          6500
-        );
-        return;
-      }
-
-      try {
-        // Dosya içeriklerini yerel bellekte beklet; uzak Explorer Paste istediğinde
-        // file_contents_request_callback -> submit_file_contents ile parça parça gönderilir.
-        stagedFilesRef.current = validFiles;
-        stagedFilesAtRef.current = Date.now();
-        fileRequestSeenRef.current = false;
-        formatListAckRef.current = null;
-        lastCliprdrWarningRef.current = null;
-
-        // IronRDP WASM initiate_file_copy yalnızca metadata nesneleri bekler
-        const descriptors = validFiles.map((f) => ({
-          name: f.name,
-          size: f.size,
-          lastModified: f.lastModified,
-          isDirectory: false,
-        }));
-        const invokeRes = session.invokeExtension(new Extension('initiate_file_copy', descriptors));
-        if (invokeRes && typeof (invokeRes as Promise<unknown>).catch === 'function') {
-          (invokeRes as Promise<unknown>).catch((asyncErr: unknown) => {
-            showToast(
-              'warn',
-              `Dosya panoya gönderilemedi: ${asyncErr instanceof Error ? asyncErr.message : String(asyncErr)}`,
-              5500
-            );
-          });
-        }
-
-        if (fileClipUnsupportedRef.current || lastCliprdrWarningRef.current) {
-          const reason = lastCliprdrWarningRef.current
-            ? describeCliprdrFailure(lastCliprdrWarningRef.current)
-            : 'Uzak Windows sunucusu dosya panosu akışını (CB_STREAM_FILECLIP_ENABLED) kabul etmedi.';
-          showToast('warn', reason, 6500);
-          return;
-        }
-
-        const totalSize = validFiles.reduce((acc, f) => acc + f.size, 0);
-        if (autoPasteAfter) {
-          pendingAutoPasteRef.current = true;
-          if (autoPasteTimerRef.current) {
-            window.clearTimeout(autoPasteTimerRef.current);
-          }
-          if (autoPasteCheckTimerRef.current) {
-            window.clearTimeout(autoPasteCheckTimerRef.current);
-          }
-          // FormatListResponse gecikirse 450ms sonra Ctrl+V tuşunu yine de gönder
-          autoPasteTimerRef.current = window.setTimeout(() => {
-            flushPendingAutoPaste();
-          }, 450);
-          // Uzak Explorer 2,5 sn içinde dosya verisi istemediyse net teşhis bilgisini ver
-          autoPasteCheckTimerRef.current = window.setTimeout(() => {
-            autoPasteCheckTimerRef.current = null;
-            if (fileRequestSeenRef.current || stagedFilesRef.current.length === 0) return;
-
-            if (fileClipUnsupportedRef.current || lastCliprdrWarningRef.current) {
-              const reason = lastCliprdrWarningRef.current
-                ? describeCliprdrFailure(lastCliprdrWarningRef.current)
-                : 'Uzak Windows sunucusu dosya panosu akışını (CB_STREAM_FILECLIP_ENABLED) kabul etmedi.';
-              showToast('warn', reason, 6500);
-              return;
-            }
-            if (formatListAckRef.current === 'rejected') {
-              showToast(
-                'warn',
-                'Uzak Windows sunucusu dosya pano bildirimini reddetti (RDP pano ilkesi kapalı olabilir).',
-                6000
-              );
-              return;
-            }
-            if (formatListAckRef.current === null) {
-              showToast(
-                'warn',
-                'Uzak sunucu dosya pano bildirimine yanıt vermedi (FormatListResponse gelmedi). Sunucuda rdpclip.exe kapalı olabilir.',
-                6500
-              );
-              return;
-            }
-            showToast(
-              'warn',
-              'Sunucu dosya pano bildirimini kabul etti fakat Explorer dosya verisini istemedi. Hedef klasörün içine tıklayıp tekrar Ctrl+V veya Sağ Tık → Yapıştır deneyin.',
-              6000
-            );
-          }, 2500);
-          showToast(
-            'info',
-            `${validFiles.length} dosya (${formatBytesTr(totalSize)}) uzak panoya gönderiliyor...`,
-            3000
-          );
-        } else {
-          if (autoPasteCheckTimerRef.current) {
-            window.clearTimeout(autoPasteCheckTimerRef.current);
-          }
-          autoPasteCheckTimerRef.current = window.setTimeout(() => {
-            autoPasteCheckTimerRef.current = null;
-            if (fileClipUnsupportedRef.current || lastCliprdrWarningRef.current) {
-              const reason = lastCliprdrWarningRef.current
-                ? describeCliprdrFailure(lastCliprdrWarningRef.current)
-                : 'Uzak Windows sunucusu dosya panosu akışını (CB_STREAM_FILECLIP_ENABLED) kabul etmedi.';
-              showToast('warn', reason, 6500);
-            }
-          }, 600);
-          showToast(
-            'ok',
-            `${validFiles.length} dosya (${formatBytesTr(totalSize)}) uzak panoya alındı. Hedef klasöre tıklayıp Ctrl+V veya Sağ Tık → Yapıştır kullanın.`,
-            5000
-          );
-        }
-      } catch (err) {
-        stagedFilesRef.current = [];
-        pendingAutoPasteRef.current = false;
-        const errMsg = err instanceof Error ? err.message : '';
-        if (errMsg) {
-          console.error('RDP initiate_file_copy hatası:', err);
-        }
-        // Yedek yol: Dosya metin ise panoya metin olarak aktar; ikili dosya için bilgi ver
-        if (
-          validFiles.length === 1 &&
-          validFiles[0].size <= 2 * 1024 * 1024 &&
-          /\.(txt|csv|log|md|json|xml|sql|ps1|bat|sh|ini|cfg|conf|yml|yaml)$/i.test(
-            validFiles[0].name
-          )
-        ) {
-          const text = new TextDecoder('utf-8').decode(validFiles[0].bytes);
-          await pushTextToRemoteClipboard(text, false);
-          if (autoPasteAfter) sendCtrlVKeys();
-          showToast(
-            'info',
-            `Uzak sunucu dosya kanalını kabul etmediği için ${validFiles[0].name} içeriği metin panosuna aktarıldı.`,
-            5000
-          );
-        } else {
-          showToast(
-            'warn',
-            'Uzak Windows sunucusu bu bağlantıda doğrudan dosya panosunu (CLIPRDR dosya akışı) desteklemiyor veya devre dışı bırakmış.',
-            5500
-          );
-        }
-      }
-    },
-    [flushPendingAutoPaste, pushTextToRemoteClipboard, sendCtrlVKeys, showToast]
-  );
-
-  const requestRemoteFileChunk = useCallback(
-    (
-      activeSession: Session,
-      fileIndex: number,
-      flags: number,
-      position: number,
-      size: number
-    ): Promise<Uint8Array> => {
-      const streamId = nextStreamIdRef.current++;
-      if (nextStreamIdRef.current > 0x7fffffff) {
-        nextStreamIdRef.current = 1;
-      }
-      const clipDataId = activeRemoteLockIdRef.current;
-
-      return new Promise<Uint8Array>((resolve, reject) => {
-        const timer = window.setTimeout(() => {
-          pendingRemoteResponsesRef.current.delete(streamId);
-          reject(new Error('Uzak sunucu dosya içeriği isteğine zamanında yanıt vermedi.'));
-        }, 15000);
-
-        pendingRemoteResponsesRef.current.set(streamId, { resolve, reject, timer });
-
-        window.setTimeout(() => {
-          if (sessionRef.current !== activeSession || stateRef.current !== 'connected') {
-            const pending = pendingRemoteResponsesRef.current.get(streamId);
-            if (pending) {
-              pendingRemoteResponsesRef.current.delete(streamId);
-              window.clearTimeout(pending.timer);
-              pending.reject(new Error('RDP bağlantısı aktif değil.'));
-            }
-            return;
-          }
-          try {
-            const payload: Record<string, number> = {
-              stream_id: streamId,
-              file_index: fileIndex,
-              flags,
-              position: Math.max(0, Math.trunc(position)),
-              size: Math.max(0, Math.trunc(size)),
-            };
-            if (clipDataId !== null && Number.isFinite(clipDataId)) {
-              payload.clip_data_id = clipDataId;
-            }
-            const res = activeSession.invokeExtension(new Extension('request_file_contents', payload));
-            if (res && typeof (res as Promise<unknown>).catch === 'function') {
-              (res as Promise<unknown>).catch((err: unknown) => {
-                const pending = pendingRemoteResponsesRef.current.get(streamId);
-                if (pending) {
-                  pendingRemoteResponsesRef.current.delete(streamId);
-                  window.clearTimeout(pending.timer);
-                  pending.reject(err instanceof Error ? err : new Error(String(err)));
-                }
-              });
-            }
-          } catch (err) {
-            const pending = pendingRemoteResponsesRef.current.get(streamId);
-            if (pending) {
-              pendingRemoteResponsesRef.current.delete(streamId);
-              window.clearTimeout(pending.timer);
-              pending.reject(err instanceof Error ? err : new Error(String(err)));
-            }
-          }
-        }, 0);
-      });
-    },
-    []
-  );
-
-  const downloadEntriesToBrowser = useCallback(
-    (entries: DownloadedRemoteEntry[]) => {
-      const filesOnly = entries.filter((e) => !e.isDirectory);
-      if (entries.length === 1 && filesOnly.length === 1) {
-        const single = filesOnly[0];
-        triggerBrowserDownload(single.bytes ?? new Uint8Array(0), single.name || 'dosya');
-        showToast('ok', `${single.name} bilgisayarınıza indirildi.`);
-        return;
-      }
-
-      const topRoots = new Set(entries.map((e) => e.path.split('/')[0]).filter(Boolean));
-      const zipBaseName =
-        topRoots.size === 1
-          ? sanitizeTransferFileName(Array.from(topRoots)[0])
-          : 'fremote-uzak-dosyalar';
-      const zipBytes = buildStoredZip(
-        entries.map((e) => ({
-          path: e.path,
-          isDirectory: e.isDirectory,
-          bytes: e.bytes,
-          lastModified: e.lastModified,
-        }))
-      );
-      triggerBrowserDownload(zipBytes, `${zipBaseName}.zip`, 'application/zip');
-      showToast('ok', `${entries.length} öğe (${zipBaseName}.zip) bilgisayarınıza indirildi.`);
-    },
-    [showToast]
-  );
-
-  const pullRemoteClipboardToLocal = useCallback(
-    async (mode: 'clipboard' | 'download', announceProgress = false) => {
-      const activeSession = sessionRef.current;
-      const entries = remoteClipboardFilesRef.current;
-      if (!activeSession || stateRef.current !== 'connected' || entries.length === 0) {
-        return;
-      }
-
-      const version = remoteClipboardVersionRef.current;
-      const cached = cachedDownloadedRef.current;
-      let downloaded: DownloadedRemoteEntry[] = [];
-      let totalBytes = 0;
-
-      if (cached && cached.version === version) {
-        downloaded = cached.entries;
-        totalBytes = downloaded.reduce((sum, item) => sum + (item.bytes?.byteLength ?? 0), 0);
-      } else {
-        const knownTotal = entries.reduce((sum, item) => sum + (item.isDirectory ? 0 : item.size), 0);
-        if (knownTotal > MAX_REMOTE_STAGE_TOTAL_BYTES) {
-          showToast(
-            'warn',
-            `Uzak panoda ${formatBytesTr(knownTotal)} veri var (sınır: ${formatBytesTr(MAX_REMOTE_STAGE_TOTAL_BYTES)}). Daha küçük dosya/klasör seçin.`,
-            6000
-          );
-          return;
-        }
-
-        isPullingRemoteFilesRef.current = true;
-        setIsPullingRemoteFiles(true);
-        if (announceProgress) {
-          showToast('info', `Uzak panodan ${entries.length} öğe alınıyor...`, 2800);
-        }
-
-        try {
-          for (const entry of entries) {
-            if (remoteClipboardVersionRef.current !== version || sessionRef.current !== activeSession) {
-              return;
-            }
-            if (entry.isDirectory) {
-              downloaded.push({
-                name: entry.name,
-                path: entry.path,
-                isDirectory: true,
-                lastModified: entry.lastModified,
-              });
-              continue;
-            }
-
-            let fileSize = entry.size;
-            try {
-              const sizeBuf = await requestRemoteFileChunk(
-                activeSession,
-                entry.index,
-                FILECONTENTS_SIZE,
-                0,
-                8
-              );
-              const decodedSize = decodeFileSizeUint64LE(sizeBuf);
-              if (decodedSize !== null) {
-                fileSize = decodedSize;
-              }
-            } catch (sizeErr) {
-              if (entry.size <= 0) {
-                throw sizeErr;
-              }
-            }
-
-            if (totalBytes + fileSize > MAX_REMOTE_STAGE_TOTAL_BYTES) {
-              throw new Error(
-                `Uzak dosya toplam boyutu ${formatBytesTr(MAX_REMOTE_STAGE_TOTAL_BYTES)} sınırını aşıyor.`
-              );
-            }
-
-            const fileBytes = new Uint8Array(fileSize);
-            let offset = 0;
-            while (offset < fileSize) {
-              if (remoteClipboardVersionRef.current !== version || sessionRef.current !== activeSession) {
-                return;
-              }
-              const askLen = Math.min(REMOTE_CLIPBOARD_CHUNK_BYTES, fileSize - offset);
-              const chunk = await requestRemoteFileChunk(
-                activeSession,
-                entry.index,
-                FILECONTENTS_RANGE,
-                offset,
-                askLen
-              );
-              if (chunk.byteLength === 0) {
-                break;
-              }
-              const writeLen = Math.min(chunk.byteLength, fileSize - offset);
-              fileBytes.set(chunk.subarray(0, writeLen), offset);
-              offset += writeLen;
-            }
-
-            const finalBytes = offset < fileSize ? fileBytes.slice(0, offset) : fileBytes;
-            totalBytes += finalBytes.byteLength;
-            downloaded.push({
-              name: entry.name,
-              path: entry.path,
-              isDirectory: false,
-              lastModified: entry.lastModified,
-              bytes: finalBytes,
-            });
-          }
-
-          if (remoteClipboardVersionRef.current !== version) {
-            return;
-          }
-          cachedDownloadedRef.current = { version, entries: downloaded };
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Uzak dosya alınamadı.';
-          showToast('warn', `Uzak panodan dosya alınamadı: ${msg}`, 6000);
-          return;
-        } finally {
-          if (remoteClipboardVersionRef.current === version) {
-            isPullingRemoteFilesRef.current = false;
-            setIsPullingRemoteFiles(false);
-          }
-        }
-      }
-
-      if (mode === 'download') {
-        downloadEntriesToBrowser(downloaded);
-        return;
-      }
-
-      const canStage = await ensureClipboardCapabilities();
-      if (!canStage) {
-        downloadEntriesToBrowser(downloaded);
-        return;
-      }
-
-      isPullingRemoteFilesRef.current = true;
-      setIsPullingRemoteFiles(true);
-      try {
-        const res = await fetch('/api/rdp-clipboard/stage', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            entries: downloaded.map((item) => ({
-              path: item.path,
-              isDirectory: item.isDirectory,
-              base64: item.isDirectory ? '' : uint8ArrayToBase64(item.bytes ?? new Uint8Array(0)),
-            })),
-          }),
-        });
-        const data = (await res.json().catch(() => null)) as {
-          ok?: boolean;
-          fallback?: string;
-          rootCount?: number;
-          fileCount?: number;
-          dirCount?: number;
-          totalBytes?: number;
-          message?: string;
-        } | null;
-
-        if (res.status === 501 || data?.fallback === 'download') {
-          canStageLocalClipboardRef.current = false;
-          downloadEntriesToBrowser(downloaded);
-          return;
-        }
-        if (!res.ok || !data?.ok) {
-          showToast(
-            'warn',
-            data?.message || 'Dosyalar yerel Windows panosuna yazılamadı. Üst çubuktan indirerek alabilirsiniz.',
-            6000
-          );
-          return;
-        }
-
-        setRemoteStageReady(true);
-        const topLabel =
-          (data.rootCount ?? 1) === 1
-            ? downloaded[0].path.split('/')[0]
-            : `${data.rootCount ?? downloaded.length} öğe`;
-        showToast(
-          'ok',
-          `${topLabel} (${formatBytesTr(totalBytes)}) yerel panoya alındı. Kendi bilgisayarınızda Ctrl+V veya Sağ Tık → Yapıştır kullanabilirsiniz.`,
-          5500
-        );
-      } catch {
-        showToast(
-          'warn',
-          'Yerel pano servisine ulaşılamadı. Üst çubuktaki düğme ile dosya/ZIP olarak indirebilirsiniz.',
-          5500
-        );
-      } finally {
-        isPullingRemoteFilesRef.current = false;
-        setIsPullingRemoteFiles(false);
-      }
-    },
-    [downloadEntriesToBrowser, ensureClipboardCapabilities, requestRemoteFileChunk, showToast]
-  );
+  const clipboard = useRdpClipboard({
+    sessionRef,
+    isConnectedRef,
+    sendCtrlVKeys,
+    showToast,
+  });
 
   const disconnect = useCallback(() => {
     clearResizeTimers();
-    clearClipboardTimers();
-    clearPendingRemoteRequests('RDP oturumu sonlandırıldı.');
-    stagedFilesRef.current = [];
-    stagedFilesAtRef.current = 0;
-    lastRemoteTextRef.current = { text: '', at: 0 };
-    fileClipUnsupportedRef.current = false;
-    lastCliprdrWarningRef.current = null;
-    formatListAckRef.current = null;
-    remoteClipboardFilesRef.current = [];
-    remoteClipboardVersionRef.current += 1;
-    cachedDownloadedRef.current = null;
-    activeRemoteLockIdRef.current = null;
-    isPullingRemoteFilesRef.current = false;
-    setRemoteClipboardCount(0);
-    setRemoteStageReady(false);
-    setIsPullingRemoteFiles(false);
+    clipboard.reset();
+    isConnectedRef.current = false;
     const active = sessionRef.current;
     sessionRef.current = null;
     if (active) {
@@ -1173,7 +439,7 @@ export function RdpSessionView({
     }
     setState('disconnected');
     setStatusMessage('RDP oturumu sonlandırıldı.');
-  }, [clearClipboardTimers, clearPendingRemoteRequests, clearResizeTimers]);
+  }, [clearResizeTimers, clipboard.reset]);
 
   const connect = useCallback(async (overrideSize?: { width: number; height: number }) => {
     const canvas = canvasRef.current;
@@ -1255,352 +521,14 @@ export function RdpSessionView({
         }
       );
 
-      // Uzak masaüstünde kopyalanan metni yerel panoya aktar (masaüstünde doğrudan Windows panosu + tarayıcı yedekleri)
-      builder.remoteClipboardChangedCallback((data: ClipboardData) => {
-        const text = extractTextFromClipboardData(data);
-        if (text === null || text.length === 0) return;
-
-        const now = Date.now();
-        if (lastRemoteTextRef.current.text === text && now - lastRemoteTextRef.current.at < 400) {
-          return;
-        }
-        lastRemoteTextRef.current = { text, at: now };
-        lastLocalTextRef.current = text;
-
-        // Uzak panoda yeni metin varsa eski dosya listesini temizle
-        remoteClipboardFilesRef.current = [];
-        cachedDownloadedRef.current = null;
-        setRemoteClipboardCount(0);
-        setRemoteStageReady(false);
-
-        void (async () => {
-          const canUseDesktopClip = await ensureClipboardCapabilities();
-          if (canUseDesktopClip) {
-            try {
-              const res = await fetch('/api/rdp-clipboard/text', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ text }),
-              });
-              if (res.ok) {
-                showToast('ok', 'Uzak masaüstünde kopyalanan metin yerel panonuza alındı.');
-                return;
-              }
-              if (res.status === 501) {
-                canStageLocalClipboardRef.current = false;
-              }
-            } catch {
-              // Tarayıcı panosu yedeğine düş
-            }
-          }
-
-          if (navigator.clipboard?.writeText) {
-            try {
-              await navigator.clipboard.writeText(text);
-              showToast('ok', 'Uzak masaüstünde kopyalanan metin yerel panonuza alındı.');
-              return;
-            } catch {
-              // execCommand yedeğine düş
-            }
-          }
-
-          if (copyTextWithExecCommandFallback(text)) {
-            showToast('ok', 'Uzak masaüstünde kopyalanan metin yerel panonuza alındı.');
-            return;
-          }
-
-          showToast(
-            'warn',
-            'Uzak metin alındı ancak yerel panoya yazılamadı. Uygulama penceresinin odakta olduğundan emin olun.',
-            5000
-          );
-        })();
-      });
-
-      // Uzak masaüstü yapıştırma istediğinde yerel panodan metni oku ve gönder
-      // (Uzak panoda aktif dosya transferi varsa eski metinle dosyanın üzerine yazma)
-      builder.forceClipboardUpdateCallback(() => {
-        if (stagedFilesRef.current.length > 0 || isPullingRemoteFilesRef.current) return;
-        if (!navigator.clipboard?.readText) return;
-        navigator.clipboard
-          .readText()
-          .then((text) => {
-            if (stagedFilesRef.current.length > 0 || isPullingRemoteFilesRef.current) return;
-            if (text && text !== lastLocalTextRef.current) {
-              void pushTextToRemoteClipboard(text, false);
-            }
-          })
-          .catch(() => {
-            // sessizce geç
-          });
-      });
-
-      // Uzak masaüstünde kopyalanan dosya/klasörleri algıla; masaüstünde yerel Windows panosuna (CF_HDROP) al
-      builder.extension(
-        new Extension(
-          'files_available_callback',
-          (
-            files: Array<{
-              name?: string;
-              path?: string;
-              size?: number;
-              lastModified?: number;
-              isDirectory?: boolean;
-            }>,
-            clipDataId?: unknown
-          ) => {
-            if (!Array.isArray(files) || files.length === 0) return;
-
-            const normalized: RemoteClipboardFileEntry[] = files.map((f, idx) => {
-              const safeName = sanitizeTransferFileName(String(f?.name || f?.path || `dosya_${idx + 1}`));
-              const safeRelPath = sanitizeRelativeTransferPath(
-                String(f?.path || f?.name || safeName),
-                safeName
-              );
-              return {
-                index: idx,
-                name: safeName,
-                path: safeRelPath,
-                size: Math.max(0, Math.trunc(Number(f?.size ?? 0))),
-                lastModified: Math.trunc(Number(f?.lastModified ?? Date.now())),
-                isDirectory: Boolean(f?.isDirectory),
-              };
-            });
-
-            const parsedLockId =
-              typeof clipDataId === 'number' && Number.isFinite(clipDataId)
-                ? Math.trunc(clipDataId)
-                : clipDataId && typeof clipDataId === 'object'
-                  ? Number(
-                      (clipDataId as { clipDataId?: number; dataId?: number }).clipDataId ??
-                        (clipDataId as { dataId?: number }).dataId
-                    )
-                  : NaN;
-
-            // Yeni uzak kopyalama geldi; eski yerel dosya sahnelemesini ve bekleyen istekleri temizle
-            clearPendingRemoteRequests('Yeni uzak pano kopyalaması alındı.');
-            activeRemoteLockIdRef.current = Number.isFinite(parsedLockId)
-              ? Math.trunc(parsedLockId)
-              : null;
-            remoteClipboardVersionRef.current += 1;
-            remoteClipboardFilesRef.current = normalized;
-            cachedDownloadedRef.current = null;
-            stagedFilesRef.current = [];
-            stagedFilesAtRef.current = 0;
-            setRemoteClipboardCount(normalized.length);
-            setRemoteStageReady(false);
-
-            const topRoots = new Set(normalized.map((item) => item.path.split('/')[0]).filter(Boolean));
-            const label =
-              topRoots.size === 1
-                ? Array.from(topRoots)[0]
-                : `${topRoots.size || normalized.length} öğe`;
-
-            if (fileClipUnsupportedRef.current) {
-              showToast(
-                'warn',
-                'Uzak Windows sunucusu dosya panosu akışını (CB_STREAM_FILECLIP_ENABLED) müzakere etmediği için dosyalar alınamıyor.',
-                6500
-              );
-              return;
-            }
-
-            void ensureClipboardCapabilities().then((canStage) => {
-              if (remoteClipboardFilesRef.current !== normalized) return;
-              if (canStage) {
-                showToast('info', `${label} uzak panodan alınıyor...`, 2500);
-                remotePullTimerRef.current = window.setTimeout(() => {
-                  remotePullTimerRef.current = null;
-                  void pullRemoteClipboardToLocal('clipboard', false);
-                }, 160);
-              } else {
-                showToast(
-                  'info',
-                  `${label} uzak panoda hazır. İndirmek için üst çubuktaki ‘Uzak Panoyu Al’ düğmesini kullanın.`,
-                  5500
-                );
-              }
-            });
-          }
-        )
-      );
-
-      // Uzak Windows Explorer yapıştırma istediğinde dosya boyutunu ve içeriğini gönder (MS-RDPECLIP)
-      builder.extension(
-        new Extension('file_contents_request_callback', (req: RemoteFileContentsRequest) => {
-          const activeSession = sessionRef.current;
-          if (!activeSession || !req) return;
-
-          fileRequestSeenRef.current = true;
-          if (autoPasteCheckTimerRef.current) {
-            window.clearTimeout(autoPasteCheckTimerRef.current);
-            autoPasteCheckTimerRef.current = null;
-          }
-
-          const streamId = Number(req.streamId ?? req.stream_id);
-          const fileIndex = Number(req.index ?? req.fileIndex ?? req.file_index);
-          const flags = Number(req.flags);
-          const staged = stagedFilesRef.current[fileIndex];
-
-          const sendResponse = (isError: boolean, data: Uint8Array, completedName?: string, completedSize?: number) => {
-            // WASM RefCell çakışmasını önlemek için yanıtı bir sonraki olay döngüsünde gönder
-            window.setTimeout(() => {
-              if (sessionRef.current !== activeSession || stateRef.current !== 'connected') {
-                return;
-              }
-              try {
-                const res = activeSession.invokeExtension(
-                  new Extension('submit_file_contents', {
-                    stream_id: streamId,
-                    is_error: isError,
-                    data,
-                  })
-                );
-                if (res && typeof (res as Promise<unknown>).catch === 'function') {
-                  (res as Promise<unknown>).catch((asyncErr: unknown) => {
-                    showToast(
-                      'warn',
-                      `Dosya verisi gönderilemedi: ${asyncErr instanceof Error ? asyncErr.message : String(asyncErr)}`,
-                      5500
-                    );
-                  });
-                }
-                if (completedName !== undefined && completedSize !== undefined) {
-                  const now = Date.now();
-                  if (
-                    lastCompletedToastRef.current.name !== completedName ||
-                    now - lastCompletedToastRef.current.at > 1500
-                  ) {
-                    lastCompletedToastRef.current = { name: completedName, at: now };
-                    showToast('ok', `${completedName} (${formatBytesTr(completedSize)}) uzak klasöre aktarıldı.`);
-                  }
-                }
-              } catch (err) {
-                const msg = err instanceof Error ? err.message : String(err);
-                console.error('RDP submit_file_contents hatası:', err);
-                showToast('warn', `Dosya aktarımı hatası: ${msg}`, 5500);
-              }
-            }, 0);
-          };
-
-          if (!staged) {
-            sendResponse(true, new Uint8Array(0));
-            return;
-          }
-
-          if ((flags & FILECONTENTS_SIZE) !== 0) {
-            sendResponse(false, encodeFileSizeUint64LE(staged.size));
-            return;
-          }
-
-          if ((flags & FILECONTENTS_RANGE) !== 0) {
-            const start = Math.max(0, Math.trunc(Number(req.position ?? 0)));
-            const reqLen = Math.max(
-              0,
-              Math.trunc(Number(req.size ?? req.requestedSize ?? req.cbRequested ?? 0))
-            );
-            const end = Math.min(staged.bytes.byteLength, start + reqLen);
-            const chunk =
-              start <= staged.bytes.byteLength
-                ? staged.bytes.slice(start, end)
-                : new Uint8Array(0);
-            const isDone = end >= staged.bytes.byteLength;
-            sendResponse(false, chunk, isDone ? staged.name : undefined, isDone ? staged.size : undefined);
-            return;
-          }
-
-          sendResponse(true, new Uint8Array(0));
-        })
-      );
-
-      // FormatListResponse geldiğinde Windows rdpclip.exe kaydı için kısa bir gecikmeyle Ctrl+V gönder
-      builder.extension(
-        new Extension('format_list_response_callback', (accepted: unknown) => {
-          const isRejected = accepted === false || accepted === 'fail';
-          formatListAckRef.current = isRejected ? 'rejected' : 'ok';
-          if (isRejected) {
-            if (autoPasteTimerRef.current) {
-              window.clearTimeout(autoPasteTimerRef.current);
-              autoPasteTimerRef.current = null;
-            }
-            if (autoPasteCheckTimerRef.current) {
-              window.clearTimeout(autoPasteCheckTimerRef.current);
-              autoPasteCheckTimerRef.current = null;
-            }
-            pendingAutoPasteRef.current = false;
-            showToast(
-              'warn',
-              'Uzak Windows sunucusu pano dosya aktarımını reddetti (grup ilkesi veya RDP ayarı kapalı olabilir).'
-            );
-            return;
-          }
-          if (pendingAutoPasteRef.current) {
-            if (autoPasteTimerRef.current) {
-              window.clearTimeout(autoPasteTimerRef.current);
-            }
-            autoPasteTimerRef.current = window.setTimeout(() => {
-              flushPendingAutoPaste();
-            }, 150);
-          }
-        })
-      );
-
-      // Uzak sunucudan istenen dosya parçalarını (FILECONTENTS_SIZE / RANGE) eşleştir
-      builder.extension(
-        new Extension(
-          'file_contents_response_callback',
-          (resp: {
-            streamId?: number;
-            stream_id?: number;
-            isError?: boolean;
-            is_error?: boolean;
-            data?: unknown;
-          }) => {
-            const sid = Number(resp?.streamId ?? resp?.stream_id);
-            const pending = pendingRemoteResponsesRef.current.get(sid);
-            if (!pending) return;
-            pendingRemoteResponsesRef.current.delete(sid);
-            window.clearTimeout(pending.timer);
-            if (resp?.isError || resp?.is_error) {
-              pending.reject(new Error('Uzak sunucu dosya içeriğini göndermeyi reddetti.'));
-              return;
-            }
-            pending.resolve(normalizeToUint8Array(resp?.data));
-          }
-        )
-      );
-
-      // Uzak pano kilit kimliğini (CB_CAN_LOCK_CLIPDATA) takip et
-      builder.extension(
-        new Extension('lock_callback', (arg: unknown) => {
-          const id =
-            typeof arg === 'number'
-              ? arg
-              : Number(
-                  (arg as { clipDataId?: number; dataId?: number } | null)?.clipDataId ??
-                    (arg as { dataId?: number } | null)?.dataId
-                );
-          if (Number.isFinite(id)) {
-            activeRemoteLockIdRef.current = id;
-          }
-        })
-      );
-      builder.extension(
-        new Extension('unlock_callback', () => {
-          activeRemoteLockIdRef.current = null;
-        })
-      );
-      builder.extension(
-        new Extension('locks_expired_callback', () => {
-          activeRemoteLockIdRef.current = null;
-        })
-      );
-
+      // Tüm çift yönlü CLIPRDR pano ve dosya/klasör aktarım callback'lerini bağla
+      clipboard.attachToBuilder(builder);
       builder.extension(new Extension('enable_credssp', true));
 
       const session = await builder.connect();
       sessionRef.current = session;
       stateRef.current = 'connected';
+      isConnectedRef.current = true;
       const actualSize = readActiveSessionSize();
       if (actualSize) {
         setDesktopSize(actualSize);
@@ -1616,6 +544,7 @@ export function RdpSessionView({
           const reason = info.reason();
           if (sessionRef.current === session) {
             sessionRef.current = null;
+            isConnectedRef.current = false;
             setState('disconnected');
             setStatusMessage(reason ? `Oturum kapandı: ${reason}` : 'RDP oturumu kapandı.');
           }
@@ -1623,6 +552,7 @@ export function RdpSessionView({
         .catch((runErr) => {
           if (sessionRef.current === session) {
             sessionRef.current = null;
+            isConnectedRef.current = false;
             const msg = formatIronError(runErr);
             setState('error');
             setErrorDetail(msg);
@@ -1635,7 +565,7 @@ export function RdpSessionView({
       setErrorDetail(msg);
       setStatusMessage('Bağlantı kurulamadı');
     }
-  }, [clearPendingRemoteRequests, disconnect, ensureClipboardCapabilities, flushPendingAutoPaste, onMarkConnected, profile, pullRemoteClipboardToLocal, pushTextToRemoteClipboard, readActiveSessionSize, showToast]);
+  }, [clipboard.attachToBuilder, disconnect, onMarkConnected, profile, readActiveSessionSize]);
 
   useEffect(() => {
     connectRef.current = connect;
@@ -1665,61 +595,9 @@ export function RdpSessionView({
   // Tarayıcı/WebView2 yerel paste olayını yakala (metin veya Explorer'dan Ctrl+C ile kopyalanan dosya)
   useEffect(() => {
     if (!isActiveTab || state !== 'connected') return;
-
-    const handleNativePaste = (e: ClipboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
-
-      if (ctrlVFallbackTimerRef.current) {
-        window.clearTimeout(ctrlVFallbackTimerRef.current);
-        ctrlVFallbackTimerRef.current = null;
-      }
-
-      const files = extractFilesFromDataTransfer(e.clipboardData);
-      if (files.length > 0) {
-        e.preventDefault();
-        e.stopPropagation();
-        void sendFilesToRemoteClipboard(files, true);
-        return;
-      }
-
-      const text = e.clipboardData?.getData('text/plain');
-      if (text) {
-        // Dosya sürükle-bırak / Dosya Gönder sonrası eski metin panosu dosyayı ezmesin
-        if (
-          stagedFilesRef.current.length > 0 &&
-          (text === lastLocalTextRef.current || Date.now() - stagedFilesAtRef.current < 15000)
-        ) {
-          e.preventDefault();
-          e.stopPropagation();
-          sendCtrlVKeys();
-          return;
-        }
-        e.preventDefault();
-        e.stopPropagation();
-        void pushTextToRemoteClipboard(text, false).then((ok) => {
-          if (ok) {
-            sendCtrlVKeys();
-          }
-        });
-        return;
-      }
-
-      // Yerel panoda metin/dosya yoksa uzak oturumda zaten kopyalanmış veriyi yapıştır
-      sendCtrlVKeys();
-    };
-
-    window.addEventListener('paste', handleNativePaste);
-    return () => window.removeEventListener('paste', handleNativePaste);
-  }, [isActiveTab, state, pushTextToRemoteClipboard, sendCtrlVKeys, sendFilesToRemoteClipboard]);
+    window.addEventListener('paste', clipboard.handleNativePaste);
+    return () => window.removeEventListener('paste', clipboard.handleNativePaste);
+  }, [isActiveTab, state, clipboard.handleNativePaste]);
 
   useEffect(() => {
     const onFsChange = () => {
@@ -1845,13 +723,7 @@ export function RdpSessionView({
     // izin ver; böylece Explorer'dan kopyalanan dosyalar (clipboardData.files) yakalanır.
     if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'v') {
       e.stopPropagation();
-      if (ctrlVFallbackTimerRef.current) {
-        window.clearTimeout(ctrlVFallbackTimerRef.current);
-      }
-      ctrlVFallbackTimerRef.current = window.setTimeout(() => {
-        ctrlVFallbackTimerRef.current = null;
-        sendCtrlVKeys();
-      }, 90);
+      clipboard.scheduleCtrlVFallback();
       return;
     }
 
@@ -1904,7 +776,7 @@ export function RdpSessionView({
         showToast('info', 'Yerel panonuzda yapıştırılacak metin bulunamadı.');
         return;
       }
-      await pushTextToRemoteClipboard(text, true);
+      await clipboard.pushText(text, true);
       canvasRef.current?.focus();
     } catch {
       showToast('warn', 'Tarayıcı pano okuma izni vermedi. Uzak ekrana tıklayıp doğrudan Ctrl+V kullanabilirsiniz.');
@@ -1929,7 +801,7 @@ export function RdpSessionView({
     if (state !== 'connected') return;
     const droppedFiles = extractFilesFromDataTransfer(e.dataTransfer);
     if (droppedFiles.length > 0) {
-      void sendFilesToRemoteClipboard(droppedFiles, false);
+      void clipboard.sendFiles(droppedFiles, false);
     }
   };
 
@@ -1994,7 +866,7 @@ export function RdpSessionView({
         className="hidden"
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) {
-            void sendFilesToRemoteClipboard(e.target.files);
+            void clipboard.sendFiles(e.target.files, false);
           }
           e.target.value = '';
         }}
@@ -2059,34 +931,29 @@ export function RdpSessionView({
                 <span>Dosya Gönder</span>
               </button>
 
-              {remoteClipboardCount > 0 && (
+              {clipboard.remoteFileCount > 0 && (
                 <button
                   type="button"
-                  disabled={isPullingRemoteFiles}
-                  onClick={() =>
-                    void pullRemoteClipboardToLocal(
-                      remoteStageReady || !canStageLocalClipboardRef.current ? 'download' : 'clipboard',
-                      true
-                    )
-                  }
+                  disabled={clipboard.isPullingRemote}
+                  onClick={clipboard.handlePullButtonClick}
                   title={
-                    remoteStageReady
+                    clipboard.remoteStageReady
                       ? 'Uzak panodaki dosya/klasör zaten yerel panoya alındı; isterseniz dosya veya ZIP olarak indirin'
                       : 'Uzak panoda kopyalanan dosya/klasörleri yerel bilgisayarınıza alın'
                   }
                   className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-900/70 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
                 >
-                  {isPullingRemoteFiles ? (
+                  {clipboard.isPullingRemote ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : (
                     <Download className="w-3.5 h-3.5" />
                   )}
                   <span>
-                    {isPullingRemoteFiles
+                    {clipboard.isPullingRemote
                       ? 'Alınıyor...'
-                      : remoteStageReady
-                        ? `İndir (${remoteClipboardCount})`
-                        : `Uzak Panoyu Al (${remoteClipboardCount})`}
+                      : clipboard.remoteStageReady
+                        ? `İndir (${clipboard.remoteFileCount})`
+                        : `Uzak Panoyu Al (${clipboard.remoteFileCount})`}
                   </span>
                 </button>
               )}

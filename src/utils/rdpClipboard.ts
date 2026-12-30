@@ -43,7 +43,7 @@ export function normalizeToUint8Array(value: unknown): Uint8Array {
 }
 
 /**
- * ClipboardEvent veya DragEvent DataTransfer nesnesinden dosya listesini güvenle çıkarır.
+ * ClipboardEvent veya DragEvent DataTransfer nesnesinden dosya listesini çıkarır.
  * Bazı WebView2 / Chromium sürümlerinde files boşken items içinde dosya yer alabilir.
  */
 export function extractFilesFromDataTransfer(
@@ -55,11 +55,11 @@ export function extractFilesFromDataTransfer(
   }
   const fromItems: File[] = [];
   if (data.items) {
-    for (let i = 0; i < data.items.length; i++) {
+    for (let i = 0; i < data.items.length; i += 1) {
       const item = data.items[i];
       if (item.kind === 'file') {
-        const f = item.getAsFile();
-        if (f) fromItems.push(f);
+        const file = item.getAsFile();
+        if (file) fromItems.push(file);
       }
     }
   }
@@ -67,16 +67,16 @@ export function extractFilesFromDataTransfer(
 }
 
 export function formatBytesTr(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) {
-    return `${(bytes / 1024).toLocaleString('tr-TR', { maximumFractionDigits: 1 })} KB`;
+  const safe = Math.max(0, Number.isFinite(bytes) ? bytes : 0);
+  if (safe < 1024) return `${Math.round(safe)} B`;
+  if (safe < 1024 * 1024) {
+    return `${(safe / 1024).toLocaleString('tr-TR', { maximumFractionDigits: 1 })} KB`;
   }
-  return `${(bytes / (1024 * 1024)).toLocaleString('tr-TR', { maximumFractionDigits: 1 })} MB`;
+  return `${(safe / (1024 * 1024)).toLocaleString('tr-TR', { maximumFractionDigits: 1 })} MB`;
 }
 
 /**
- * Yerel metni IronRDP ClipboardData nesnesine dönüştürür.
- * Çağıran taraf kullanımdan sonra nesneyi onClipboardPaste içine verebilir.
+ * Yerel düz metni IronRDP ClipboardData nesnesine dönüştürür.
  */
 export function buildTextClipboardData(text: string): ClipboardData {
   const data = new ClipboardData();
@@ -85,34 +85,37 @@ export function buildTextClipboardData(text: string): ClipboardData {
 }
 
 /**
- * Uzak masaüstünden gelen ClipboardData nesnesinden düz metin içeriğini güvenle okur.
+ * Uzak masaüstünden gelen ClipboardData nesnesinden yalnızca düz metin (text/plain) içeriğini okur.
+ * HTML içeriğini düz metin gibi döndürerek panoyu bozmamak için text/html okunmaz.
  */
 export function extractTextFromClipboardData(data: ClipboardData): string | null {
   try {
     if (data.isEmpty()) return null;
     const items = data.items();
-    let htmlFallback: string | null = null;
+    let plainText: string | null = null;
     for (const item of items) {
-      const mime = String(item.mimeType() || '').toLowerCase();
-      const val = item.value();
-      item.free();
-      if (mime.startsWith('text/plain')) {
-        if (typeof val === 'string') return val;
-        if (val instanceof Uint8Array || val instanceof ArrayBuffer || ArrayBuffer.isView(val)) {
-          return new TextDecoder('utf-8').decode(normalizeToUint8Array(val));
+      try {
+        const mime = String(item.mimeType() || '').toLowerCase();
+        if (plainText === null && (mime === 'text/plain' || mime.startsWith('text/plain;'))) {
+          const val = item.value();
+          if (typeof val === 'string') {
+            plainText = val;
+          } else if (val instanceof Uint8Array || val instanceof ArrayBuffer || ArrayBuffer.isView(val)) {
+            plainText = new TextDecoder('utf-8').decode(normalizeToUint8Array(val));
+          }
         }
-      } else if (mime.startsWith('text/html') && htmlFallback === null && typeof val === 'string') {
-        htmlFallback = val;
+      } finally {
+        item.free();
       }
     }
-    return htmlFallback;
+    return plainText;
   } catch {
     return null;
   }
 }
 
 /**
- * navigator.clipboard.writeText reddedildiğinde (ör. odak dışı WebView2 callback'i)
+ * navigator.clipboard.writeText başarısız olduğunda (ör. odak dışı WebView2 olayı)
  * gizli textarea + execCommand('copy') ile yedek kopyalama dener.
  */
 export function copyTextWithExecCommandFallback(text: string): boolean {
@@ -144,10 +147,15 @@ export function copyTextWithExecCommandFallback(text: string): boolean {
 }
 
 /**
- * Uzak sunucuya yazılacak dosya adını güvenli hale getirir (dizin kaçışı engellenir).
+ * Dosya adını tek segmentli ve güvenli hale getirir (dizin kaçışı engellenir).
  */
 export function sanitizeTransferFileName(name: string): string {
-  const base = name.replace(/[/\\]/g, '_').replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  const base = name
+    .replace(/[/\\]/g, '_')
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/[<>:"|?*]/g, '_')
+    .replace(/[. ]+$/, '')
+    .trim();
   if (!base || base === '.' || base === '..') {
     return `dosya_${Date.now()}`;
   }
@@ -171,6 +179,23 @@ export function sanitizeRelativeTransferPath(rawPath: string, fallbackName: stri
   return segments.join('/').slice(0, 240);
 }
 
+/**
+ * Uzak CLIPRDR callback parametresinden geçerli uint32 clipDataId değerini çıkarır.
+ */
+export function parseClipDataId(raw: unknown): number | null {
+  let num = NaN;
+  if (typeof raw === 'number') {
+    num = raw;
+  } else if (raw && typeof raw === 'object') {
+    const obj = raw as { clipDataId?: unknown; clip_data_id?: unknown; dataId?: unknown };
+    num = Number(obj.clipDataId ?? obj.clip_data_id ?? obj.dataId);
+  }
+  if (!Number.isFinite(num) || num < 0 || num > 0xffffffff) {
+    return null;
+  }
+  return Math.trunc(num);
+}
+
 export function uint8ArrayToBase64(bytes: Uint8Array): string {
   if (bytes.byteLength === 0) return '';
   const chunkSize = 0x8000;
@@ -191,9 +216,9 @@ export interface ZipEntryInput {
 
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
+  for (let n = 0; n < 256; n += 1) {
     let c = n;
-    for (let k = 0; k < 8; k++) {
+    for (let k = 0; k < 8; k += 1) {
       c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
     }
     table[n] = c >>> 0;
@@ -203,7 +228,7 @@ const CRC32_TABLE = (() => {
 
 function computeCrc32(data: Uint8Array): number {
   let crc = 0xffffffff;
-  for (let i = 0; i < data.length; i++) {
+  for (let i = 0; i < data.length; i += 1) {
     crc = CRC32_TABLE[(crc ^ data[i]) & 0xff] ^ (crc >>> 8);
   }
   return (crc ^ 0xffffffff) >>> 0;
@@ -215,7 +240,7 @@ function toDosDateTime(ms?: number): { dosTime: number; dosDate: number } {
   const dosTime =
     ((d.getHours() & 0x1f) << 11) |
     ((d.getMinutes() & 0x3f) << 5) |
-    ((Math.floor(d.getSeconds() / 2)) & 0x1f);
+    (Math.floor(d.getSeconds() / 2) & 0x1f);
   const dosDate =
     (((year - 1980) & 0x7f) << 9) |
     (((d.getMonth() + 1) & 0x0f) << 5) |
@@ -246,13 +271,12 @@ export function buildStoredZip(entries: ZipEntryInput[]): Uint8Array {
     const crc = computeCrc32(data);
     const { dosTime, dosDate } = toDosDateTime(entry.lastModified);
 
-    // Local file header (30 + nameBytes.length)
     const localHeader = new Uint8Array(30 + nameBytes.length);
     const lv = new DataView(localHeader.buffer);
     lv.setUint32(0, 0x04034b50, true);
-    lv.setUint16(4, 20, true); // version needed
+    lv.setUint16(4, 20, true);
     lv.setUint16(6, 0x0800, true); // UTF-8
-    lv.setUint16(8, 0, true); // method: STORE
+    lv.setUint16(8, 0, true); // STORE
     lv.setUint16(10, dosTime, true);
     lv.setUint16(12, dosDate, true);
     lv.setUint32(14, crc, true);
@@ -265,7 +289,6 @@ export function buildStoredZip(entries: ZipEntryInput[]): Uint8Array {
     localParts.push(localHeader);
     if (data.length > 0) localParts.push(data);
 
-    // Central directory header (46 + nameBytes.length)
     const centralHeader = new Uint8Array(46 + nameBytes.length);
     const cv = new DataView(centralHeader.buffer);
     cv.setUint32(0, 0x02014b50, true);
@@ -305,8 +328,7 @@ export function buildStoredZip(entries: ZipEntryInput[]): Uint8Array {
   ev.setUint32(16, offset, true);
   ev.setUint16(20, 0, true);
 
-  const totalLen = offset + centralSize + endHeader.length;
-  const out = new Uint8Array(totalLen);
+  const out = new Uint8Array(offset + centralSize + endHeader.length);
   let cursor = 0;
   for (const part of localParts) {
     out.set(part, cursor);
@@ -324,7 +346,7 @@ export function triggerBrowserDownload(
   bytes: Uint8Array,
   fileName: string,
   mimeType = 'application/octet-stream'
-) {
+): void {
   const safeBytes = new Uint8Array(bytes.byteLength);
   safeBytes.set(bytes);
   const blob = new Blob([safeBytes], { type: mimeType });

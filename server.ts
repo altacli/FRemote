@@ -714,11 +714,12 @@ async function startServer(): Promise<void> {
           {
             env: { ...process.env, [envKey]: payloadPath },
             windowsHide: true,
-            timeout: 10000,
+            timeout: 12000,
           },
           (err, _stdout, stderr) => {
             if (err) {
-              reject(new Error((stderr || err.message || 'Windows pano işlemi başarısız').trim()));
+              const detail = (stderr || err.message || 'Windows pano işlemi başarısız').trim();
+              reject(new Error(detail));
             } else {
               resolve();
             }
@@ -731,9 +732,12 @@ async function startServer(): Promise<void> {
         await new Promise((r) => setTimeout(r, 150));
         return runOnce();
       })
-      .catch(async () => {
+      .catch(async (err) => {
         await new Promise((r) => setTimeout(r, 350));
-        return runOnce();
+        return runOnce().catch((finalErr) => {
+          console.error('[fremote-clipboard]', finalErr?.message || err?.message || finalErr);
+          throw finalErr;
+        });
       })
       .finally(() => {
         try {
@@ -749,9 +753,10 @@ async function startServer(): Promise<void> {
       "$ErrorActionPreference = 'Stop'",
       'Add-Type -AssemblyName System.Windows.Forms',
       '$raw = [System.IO.File]::ReadAllText($env:FREMOTE_CLIP_LIST, [System.Text.Encoding]::UTF8)',
-      '$items = @($raw | ConvertFrom-Json)',
+      '$parsed = ConvertFrom-Json -InputObject $raw',
+      '$items = if ($parsed -is [System.Array]) { $parsed } else { @($parsed) }',
       '$sc = New-Object System.Collections.Specialized.StringCollection',
-      'foreach ($p in $items) { $full = [string]$p; if ($full -and (Test-Path -LiteralPath $full)) { [void]$sc.Add($full) } }',
+      'foreach ($p in $items) { if ($null -ne $p) { $full = [string]$p; if ($full -and (Test-Path -LiteralPath $full)) { [void]$sc.Add($full) } } }',
       "if ($sc.Count -eq 0) { throw 'No staged files found' }",
       '[System.Windows.Forms.Clipboard]::SetFileDropList($sc)',
     ].join('; ');
@@ -765,7 +770,7 @@ async function startServer(): Promise<void> {
       "$ErrorActionPreference = 'Stop'",
       'Add-Type -AssemblyName System.Windows.Forms',
       '$txt = [System.IO.File]::ReadAllText($env:FREMOTE_CLIP_TEXT, [System.Text.Encoding]::UTF8)',
-      '[System.Windows.Forms.Clipboard]::SetText($txt)',
+      'if ($txt.Length -eq 0) { [System.Windows.Forms.Clipboard]::Clear() } else { [System.Windows.Forms.Clipboard]::SetText($txt) }',
     ].join('; ');
 
     return runPowerShellClipboard(psScript, textFilePath, text, 'FREMOTE_CLIP_TEXT');
