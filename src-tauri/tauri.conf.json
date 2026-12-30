@@ -42,7 +42,8 @@
       },
       "nsis": {
         "languages": ["Turkish", "English"],
-        "installMode": "currentUser"
+        "installMode": "currentUser",
+        "installerHooks": "./windows/hooks.nsh"
       }
     },
     "linux": {

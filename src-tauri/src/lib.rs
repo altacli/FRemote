@@ -158,6 +158,15 @@ fn kill_sidecar(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<SidecarState>() {
         if let Ok(mut guard) = state.child.lock() {
             if let Some(child) = guard.take() {
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    let pid = child.pid();
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/F", "/T", "/PID", &pid.to_string()])
+                        .creation_flags(0x0800_0000)
+                        .status();
+                }
                 let _ = child.kill();
             }
         }
@@ -319,7 +328,15 @@ pub fn run() {
         .expect("FRemote masaüstü uygulaması başlatılırken hata oluştu.");
 
     app.run(|app_handle, event| {
-        if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+        if matches!(
+            event,
+            RunEvent::ExitRequested { .. }
+                | RunEvent::Exit
+                | RunEvent::WindowEvent {
+                    event: tauri::WindowEvent::Destroyed,
+                    ..
+                }
+        ) {
             kill_sidecar(app_handle);
         }
     });
