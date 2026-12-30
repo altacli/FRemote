@@ -905,6 +905,182 @@ async function startServer(): Promise<void> {
     }
   });
 
+  // Yerel Windows panosundaki dosyaları (Explorer Ctrl+C / CF_HDROP) oku — WebView2 clipboardData.files boş döndüğünde kullanılır
+  function readWindowsClipboardDropList(): Promise<string[]> {
+    const outFilePath = path.resolve(RDP_CLIPBOARD_STAGE_ROOT, `drop-${crypto.randomUUID()}.json`);
+    fs.mkdirSync(path.dirname(outFilePath), { recursive: true });
+    const psExe = resolveWindowsPowerShellPath();
+    const psScript = [
+      "$ErrorActionPreference = 'Stop'",
+      'Add-Type -AssemblyName System.Windows.Forms',
+      '$list = New-Object System.Collections.Generic.List[string]',
+      'if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {',
+      '  $drop = [System.Windows.Forms.Clipboard]::GetFileDropList()',
+      '  foreach ($p in $drop) { if ($p) { [void]$list.Add([string]$p) } }',
+      '}',
+      '$json = ConvertTo-Json -InputObject @($list) -Compress',
+      '[System.IO.File]::WriteAllText($env:FREMOTE_CLIP_OUT, $json, [System.Text.Encoding]::UTF8)',
+    ].join('; ');
+
+    return new Promise<string[]>((resolve, reject) => {
+      execFile(
+        psExe,
+        ['-NoProfile', '-STA', '-NonInteractive', '-Command', psScript],
+        {
+          env: { ...process.env, FREMOTE_CLIP_OUT: outFilePath },
+          windowsHide: true,
+          timeout: 8000,
+        },
+        (err, _stdout, stderr) => {
+          try {
+            if (err) {
+              reject(new Error((stderr || err.message || 'Yerel pano okunamadı').trim()));
+              return;
+            }
+            if (!fs.existsSync(outFilePath)) {
+              resolve([]);
+              return;
+            }
+            const raw = fs.readFileSync(outFilePath, 'utf8').replace(/^\uFEFF/, '').trim();
+            if (!raw || raw === 'null') {
+              resolve([]);
+              return;
+            }
+            const parsed = JSON.parse(raw) as unknown;
+            if (Array.isArray(parsed)) {
+              resolve(parsed.filter((item): item is string => typeof item === 'string' && item.length > 0));
+            } else if (typeof parsed === 'string' && parsed.length > 0) {
+              resolve([parsed]);
+            } else {
+              resolve([]);
+            }
+          } catch (parseErr) {
+            reject(parseErr instanceof Error ? parseErr : new Error('Pano dosya listesi çözülemedi.'));
+          } finally {
+            try {
+              if (fs.existsSync(outFilePath)) fs.unlinkSync(outFilePath);
+            } catch {
+              // yok say
+            }
+          }
+        }
+      );
+    });
+  }
+
+  app.get('/api/rdp-clipboard/local-files', async (req, res) => {
+    if (!IS_DESKTOP || process.platform !== 'win32') {
+      res.status(501).json({
+        ok: false,
+        files: [],
+        message: 'Doğrudan yerel pano dosya okuma yalnızca Windows masaüstü uygulamasında kullanılabilir.',
+      });
+      return;
+    }
+    if (!isLoopbackAddress(req.socket.remoteAddress) || !isAllowedOrigin(req as unknown as http.IncomingMessage)) {
+      res.status(403).json({ ok: false, files: [], message: 'Bu uç yalnızca yerel uygulama penceresinden çağrılabilir.' });
+      return;
+    }
+
+    try {
+      const pathsList = await readWindowsClipboardDropList();
+      if (pathsList.length === 0) {
+        res.json({ ok: true, files: [], skippedDirectories: 0 });
+        return;
+      }
+
+      const maxSingleBytes = 25 * 1024 * 1024;
+      const filesOut: Array<{ name: string; size: number; lastModified: number; base64: string }> = [];
+      const skippedNames: string[] = [];
+      let skippedDirectories = 0;
+      let totalBytes = 0;
+
+      for (const rawPath of pathsList.slice(0, 50)) {
+        let stat: fs.Stats;
+        try {
+          stat = fs.lstatSync(rawPath);
+        } catch {
+          continue;
+        }
+        if (stat.isSymbolicLink()) {
+          skippedNames.push(path.basename(rawPath));
+          continue;
+        }
+        if (stat.isDirectory()) {
+          skippedDirectories += 1;
+          continue;
+        }
+        if (!stat.isFile()) continue;
+
+        if (stat.size > maxSingleBytes || totalBytes + stat.size > MAX_RDP_STAGE_TOTAL_BYTES) {
+          skippedNames.push(path.basename(rawPath));
+          continue;
+        }
+
+        const buf = fs.readFileSync(rawPath);
+        totalBytes += buf.byteLength;
+        filesOut.push({
+          name: path.basename(rawPath),
+          size: buf.byteLength,
+          lastModified: Math.trunc(stat.mtimeMs || Date.now()),
+          base64: buf.toString('base64'),
+        });
+      }
+
+      res.json({
+        ok: true,
+        files: filesOut,
+        skippedDirectories,
+        skippedNames,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Yerel pano dosyaları okunamadı.';
+      console.error('[fremote-clipboard:local-files]', message);
+      res.status(500).json({ ok: false, files: [], message });
+    }
+  });
+
+  // Uzak Windows sunucusunun dosya paylaşımını yerel Windows Gezgini'nde aç (isteğe bağlı Dosya İndir yardımcısı)
+  const ALLOWED_EXPLORER_SHARES = new Set(['', 'C$', 'D$', 'Users']);
+  const SAFE_SHARE_HOST_RE = /^[a-zA-Z0-9._-]{1,253}$/;
+
+  app.post('/api/rdp-clipboard/open-share', express.json({ limit: '16kb' }), (req, res) => {
+    if (!IS_DESKTOP || process.platform !== 'win32') {
+      res.status(501).json({
+        ok: false,
+        message: 'Windows paylaşım penceresi yalnızca Windows masaüstü uygulamasında açılabilir.',
+      });
+      return;
+    }
+    if (!isLoopbackAddress(req.socket.remoteAddress) || !isAllowedOrigin(req as unknown as http.IncomingMessage)) {
+      res.status(403).json({ ok: false, message: 'Bu uç yalnızca yerel uygulama penceresinden çağrılabilir.' });
+      return;
+    }
+
+    const host = typeof req.body?.host === 'string' ? req.body.host.trim() : '';
+    const share = typeof req.body?.share === 'string' ? req.body.share.trim() : 'C$';
+    if (!host || !SAFE_SHARE_HOST_RE.test(host) || host.startsWith('-') || host.includes('..')) {
+      res.status(400).json({ ok: false, message: 'Geçersiz sunucu adresi.' });
+      return;
+    }
+    if (!ALLOWED_EXPLORER_SHARES.has(share)) {
+      res.status(400).json({ ok: false, message: 'İzin verilmeyen paylaşım adı.' });
+      return;
+    }
+
+    const uncPath = share ? `\\\\${host}\\${share}` : `\\\\${host}`;
+    try {
+      const child = execFile('explorer.exe', [uncPath], { windowsHide: false }, () => {
+        // explorer.exe başarılı açılsa bile 1 çıkış kodu döndürebilir; yok say
+      });
+      child.unref();
+      res.json({ ok: true, path: uncPath });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Windows Gezgini başlatılamadı.';
+      res.status(500).json({ ok: false, message });
+    }
+  });
+
   // IronRDP WebAssembly ikilisini doğru MIME türüyle sun
   app.get('/wasm/rdp_client_bg.wasm', (_req, res) => {
     const targetPath = resolveWasmPath();
