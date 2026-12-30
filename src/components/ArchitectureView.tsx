@@ -90,7 +90,7 @@ export function ArchitectureView() {
               Password Manager
             </h2>
             <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-              Yerel şifreli depolama, otomatik/manuel yedekleme ve mRemoteNG XML içe aktarma.
+              Yerel şifreli depolama, otomatik/manuel yedekleme, mRemoteNG XML ve MobaXterm içe aktarma.
             </p>
           </div>
         </div>

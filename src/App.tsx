@@ -62,6 +62,7 @@ import { VaultLockScreen } from './components/VaultLockScreen';
 import { ConnectionModal } from './components/ConnectionModal';
 import { FolderModal } from './components/FolderModal';
 import { MRemoteImportModal } from './components/MRemoteImportModal';
+import { MobaXtermImportModal } from './components/MobaXtermImportModal';
 import { QuickLauncherModal } from './components/QuickLauncherModal';
 import { SshTerminalView } from './components/SshTerminalView';
 import { RdpSessionView } from './components/RdpSessionView';
@@ -259,6 +260,8 @@ export default function App() {
   const [connectionModal, setConnectionModal] = useState<ConnectionModalState>(null);
   const [folderModal, setFolderModal] = useState<FolderModalState>(null);
   const [mremoteModalOpen, setMremoteModalOpen] = useState(false);
+  const [mobaxtermModalOpen, setMobaxtermModalOpen] = useState(false);
+  const [mobaxtermInitialFile, setMobaxtermInitialFile] = useState<File | null>(null);
   const [quickLauncherOpen, setQuickLauncherOpen] = useState(false);
   const [activeToolModal, setActiveToolModal] = useState<ActiveToolModal>(null);
   const [deleteCandidate, setDeleteCandidate] = useState<ConnectionProfile | null>(null);
@@ -807,6 +810,44 @@ export default function App() {
     [savedConnections, folders, commitVaultState, showNotice]
   );
 
+  const handleMobaXtermRestore = useCallback(
+    (payload: {
+      connections: ConnectionProfile[];
+      folders: string[];
+      mode: 'merge' | 'replace';
+    }) => {
+      const nextConnections =
+        payload.mode === 'replace'
+          ? payload.connections
+          : [...savedConnections, ...payload.connections];
+      const nextFolders =
+        payload.mode === 'replace'
+          ? collectAllFolderPaths(payload.folders, payload.connections)
+          : collectAllFolderPaths([...folders, ...payload.folders], nextConnections);
+      commitVaultState(nextConnections, nextFolders);
+      if (payload.mode === 'replace') {
+        setSelectedFolder(null);
+        setTabs((prev) =>
+          prev.filter(
+            (t) =>
+              !t.closable ||
+              t.kind === 'vault' ||
+              t.kind === 'security' ||
+              t.kind === 'backup' ||
+              t.kind === 'architecture'
+          )
+        );
+      }
+      setActiveTabId(HOME_TAB.id);
+      setMobaxtermModalOpen(false);
+      setMobaxtermInitialFile(null);
+      showNotice(
+        `MobaXterm yedeği geri yüklendi: ${payload.connections.length} bağlantı ve ${payload.folders.length} klasör aktarıldı.`
+      );
+    },
+    [savedConnections, folders, commitVaultState, showNotice]
+  );
+
   const handleMarkConnected = useCallback(
     (profileId: string) => {
       if (!savedConnections.some((c) => c.id === profileId)) return;
@@ -1143,11 +1184,20 @@ export default function App() {
       setMremoteModalOpen(true);
       return;
     }
+    if (lower.endsWith('.mxtsessions') || lower.endsWith('.ini')) {
+      if (!isUnlocked) {
+        showNotice('MobaXterm dosyasını içe aktarmak için önce Password Manager kilidini açın.', 'warn');
+        return;
+      }
+      setMobaxtermInitialFile(file);
+      setMobaxtermModalOpen(true);
+      return;
+    }
     try {
       const text = await file.text();
       const parsed = JSON.parse(text) as Partial<EncryptedVaultEnvelope>;
       if (parsed.format !== 'uzakbag-vault' || !parsed.ciphertext || !parsed.salt || !parsed.iv) {
-        showNotice('Geçersiz dosya formatı. .vault.json veya mRemoteNG .xml seçin.', 'warn');
+        showNotice('Geçersiz dosya formatı. .vault.json, mRemoteNG .xml veya MobaXterm .mxtsessions seçin.', 'warn');
         return;
       }
       setImportPassDraft('');
@@ -1368,11 +1418,11 @@ export default function App() {
 
   return (
     <div className="h-screen w-full flex flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
-      {/* Gizli dosya seçici (Ctrl+O / .vault.json / .xml) */}
+      {/* Gizli dosya seçici (Ctrl+O / .vault.json / .xml / .mxtsessions / .ini) */}
       <input
         ref={fileOpenInputRef}
         type="file"
-        accept=".json,.xml,application/json,text/xml"
+        accept=".json,.xml,.mxtsessions,.ini,application/json,text/xml"
         className="hidden"
         onChange={(e) => {
           const f = e.target.files?.[0];
@@ -1422,6 +1472,10 @@ export default function App() {
           showNotice('Tüm açık bağlantılara yeniden bağlanma sinyali gönderildi.');
         }}
         onImportMRemoteXml={() => setMremoteModalOpen(true)}
+        onImportMobaXterm={() => {
+          setMobaxtermInitialFile(null);
+          setMobaxtermModalOpen(true);
+        }}
         onImportVaultFile={() => fileOpenInputRef.current?.click()}
         onExportVaultFile={() => void handleExportEncryptedVault()}
         onLockVault={handleLockVault}
@@ -1747,6 +1801,10 @@ export default function App() {
                       onEditConnection={(profile) => setConnectionModal({ profile })}
                       onDeleteConnection={(profile) => setDeleteCandidate(profile)}
                       onImportMRemoteXml={() => setMremoteModalOpen(true)}
+                      onImportMobaXterm={() => {
+                        setMobaxtermInitialFile(null);
+                        setMobaxtermModalOpen(true);
+                      }}
                       onOpenVaultSettings={() => openStaticTab('vault')}
                       onLockVault={handleLockVault}
                     />
@@ -1835,6 +1893,10 @@ export default function App() {
                       onBackupToServerDisk={handleBackupToServerDisk}
                       onRestoreEnvelope={handleRestoreEnvelope}
                       onImportMRemoteXml={() => setMremoteModalOpen(true)}
+                      onImportMobaXterm={() => {
+                        setMobaxtermInitialFile(null);
+                        setMobaxtermModalOpen(true);
+                      }}
                     />
                   ) : (
                     <VaultLockScreen
@@ -2011,6 +2073,19 @@ export default function App() {
           existingConnectionCount={savedConnections.length}
           onRestore={handleMRemoteRestore}
           onClose={() => setMremoteModalOpen(false)}
+        />
+      )}
+
+      {mobaxtermModalOpen && (
+        <MobaXtermImportModal
+          defaultKeyboardLayout={settings.defaultKeyboardLayout}
+          existingConnectionCount={savedConnections.length}
+          initialFile={mobaxtermInitialFile}
+          onRestore={handleMobaXtermRestore}
+          onClose={() => {
+            setMobaxtermModalOpen(false);
+            setMobaxtermInitialFile(null);
+          }}
         />
       )}
 

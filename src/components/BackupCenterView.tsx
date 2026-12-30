@@ -1,4 +1,4 @@
-import { Download, FileCode2 } from 'lucide-react';
+import { Download, FileCode2, TerminalSquare } from 'lucide-react';
 import type { EncryptedVaultEnvelope, VaultSettings } from '../types/connection';
 import { BackupAndHealthPanel } from './BackupAndHealthPanel';
 
@@ -16,6 +16,7 @@ interface BackupCenterViewProps {
     customPassword?: string
   ) => Promise<void>;
   onImportMRemoteXml: () => void;
+  onImportMobaXterm: () => void;
 }
 
 export function BackupCenterView({
@@ -28,6 +29,7 @@ export function BackupCenterView({
   onBackupToServerDisk,
   onRestoreEnvelope,
   onImportMRemoteXml,
+  onImportMobaXterm,
 }: BackupCenterViewProps) {
   return (
     <div className="h-full overflow-y-auto thin-scroll bg-slate-50 dark:bg-slate-950 p-6">
@@ -52,6 +54,14 @@ export function BackupCenterView({
             </button>
             <button
               type="button"
+              onClick={onImportMobaXterm}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <TerminalSquare className="w-3.5 h-3.5" />
+              <span>MobaXterm Geri Yükle</span>
+            </button>
+            <button
+              type="button"
               onClick={() => void onExportEncryptedVault()}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
@@ -70,6 +80,7 @@ export function BackupCenterView({
           onBackupToServerDisk={onBackupToServerDisk}
           onRestoreEnvelope={onRestoreEnvelope}
           onImportMRemoteXml={onImportMRemoteXml}
+          onImportMobaXterm={onImportMobaXterm}
         />
       </div>
     </div>

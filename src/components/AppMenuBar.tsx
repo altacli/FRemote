@@ -17,7 +17,6 @@ import {
   HelpCircle,
   Info,
   KeyRound,
-  Keyboard,
   LayoutGrid,
   Lock,
   Maximize2,
@@ -30,6 +29,7 @@ import {
   Settings,
   ShieldCheck,
   Terminal,
+  TerminalSquare,
   Trash2,
   Unlock,
   Upload,
@@ -62,6 +62,7 @@ export interface AppMenuBarProps {
   onDuplicateActiveConnection: () => void;
   onReconnectAll: () => void;
   onImportMRemoteXml: () => void;
+  onImportMobaXterm: () => void;
   onImportVaultFile: () => void;
   onExportVaultFile: () => void;
   onLockVault: () => void;
@@ -327,6 +328,12 @@ export function AppMenuBar(props: AppMenuBarProps) {
                       onClick={() => closeAll(props.onImportMRemoteXml)}
                     />
                     <MenuItem
+                      icon={TerminalSquare}
+                      label="MobaXterm Geri Yükle..."
+                      disabled={!props.isUnlocked}
+                      onClick={() => closeAll(props.onImportMobaXterm)}
+                    />
+                    <MenuItem
                       icon={FolderOpen}
                       label="Şifreli Yedek (.vault.json)..."
                       onClick={() => closeAll(props.onImportVaultFile)}
@@ -571,11 +578,6 @@ export function AppMenuBar(props: AppMenuBarProps) {
                 icon={HelpCircle}
                 label="FRemote Yardım"
                 shortcut="F1"
-                onClick={() => closeAll(props.onOpenHelp)}
-              />
-              <MenuItem
-                icon={Keyboard}
-                label="Klavye Kısayolları"
                 onClick={() => closeAll(props.onOpenHelp)}
               />
               <MenuItem

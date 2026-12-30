@@ -8,6 +8,7 @@ import {
   HardDrive,
   RefreshCw,
   RotateCcw,
+  TerminalSquare,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -43,6 +44,7 @@ interface BackupAndHealthPanelProps {
     customPassword?: string
   ) => Promise<void>;
   onImportMRemoteXml: () => void;
+  onImportMobaXterm: () => void;
 }
 
 const DEFAULT_BACKUP_SETTINGS: BackupSettings = {
@@ -77,6 +79,7 @@ export function BackupAndHealthPanel({
   onBackupToServerDisk,
   onRestoreEnvelope,
   onImportMRemoteXml,
+  onImportMobaXterm,
 }: BackupAndHealthPanelProps) {
   const backupSettings = settings.backupSettings ?? DEFAULT_BACKUP_SETTINGS;
   const restoreFileRef = useRef<HTMLInputElement>(null);
@@ -325,6 +328,15 @@ export function BackupAndHealthPanel({
             >
               <FileCode2 className="w-3.5 h-3.5" />
               <span>mRemote XML</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onImportMobaXterm}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <TerminalSquare className="w-3.5 h-3.5" />
+              <span>MobaXterm</span>
             </button>
           </div>
         </div>

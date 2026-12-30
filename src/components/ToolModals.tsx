@@ -789,7 +789,7 @@ export function SshPickerModal({
 const SHORTCUT_ROWS = [
   { key: 'Ctrl+N', desc: 'Yeni bağlantı oluştur' },
   { key: 'Ctrl+Shift+N', desc: 'Yeni klasör oluştur' },
-  { key: 'Ctrl+O', desc: 'Bağlantı dosyası aç (.vault.json / mRemoteNG XML)' },
+  { key: 'Ctrl+O', desc: 'Bağlantı dosyası aç (.vault.json / mRemoteNG XML / MobaXterm)' },
   { key: 'Ctrl+S', desc: 'Şifreli bağlantıları kaydet ve yedekle' },
   { key: 'Ctrl+Shift+S', desc: 'Bağlantı dosyasını farklı konuma kaydet' },
   { key: 'Alt+M / Ctrl+K', desc: 'Hızlı bağlantı arama penceresi' },
@@ -871,7 +871,7 @@ export function HelpAboutModal({
           </span>
         </div>
         <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-          Açık kaynak bileşenlerle (MIT / Apache 2.0 / W3C) hazırlanmış, Türkçe karakter ve klavye tam destekli, şifreli Password Manager içeren sekmeli uzak bağlantı yöneticisi.
+          Bu uygulama Fatih Altaçli tarafından açık kaynak bileşenlerle (MIT / Apache 2.0 / W3C) hazırlanmış, Türkçe karakter ve klavye tam destekli, şifreli Password Manager içeren sekmeli uzak bağlantı yöneticisidir.
         </p>
       </div>
     </ModalShell>

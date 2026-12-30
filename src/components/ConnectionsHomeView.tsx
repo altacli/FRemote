@@ -20,6 +20,7 @@ import {
   Search,
   Settings,
   Terminal,
+  TerminalSquare,
   Trash2,
   Zap,
 } from 'lucide-react';
@@ -53,6 +54,7 @@ interface ConnectionsHomeViewProps {
   onEditConnection: (profile: ConnectionProfile) => void;
   onDeleteConnection: (profile: ConnectionProfile) => void;
   onImportMRemoteXml: () => void;
+  onImportMobaXterm: () => void;
   onOpenVaultSettings: () => void;
   onLockVault: () => void;
 }
@@ -73,6 +75,7 @@ export function ConnectionsHomeView({
   onEditConnection,
   onDeleteConnection,
   onImportMRemoteXml,
+  onImportMobaXterm,
   onOpenVaultSettings,
   onLockVault,
 }: ConnectionsHomeViewProps) {
@@ -310,6 +313,14 @@ export function ConnectionsHomeView({
             >
               <FileCode2 className="w-3.5 h-3.5" />
               <span>mRemote XML</span>
+            </button>
+            <button
+              type="button"
+              onClick={onImportMobaXterm}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <TerminalSquare className="w-3.5 h-3.5" />
+              <span>MobaXterm</span>
             </button>
             <button
               type="button"
@@ -602,6 +613,14 @@ export function ConnectionsHomeView({
                 >
                   <FileCode2 className="w-3.5 h-3.5" />
                   <span>mRemoteNG XML Geri Yükle</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onImportMobaXterm}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer"
+                >
+                  <TerminalSquare className="w-3.5 h-3.5" />
+                  <span>MobaXterm Geri Yükle</span>
                 </button>
               </div>
             </div>

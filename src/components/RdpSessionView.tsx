@@ -30,11 +30,6 @@ import {
   UploadCloud,
   Scan,
   Frame,
-  X,
-  Folder,
-  FileText,
-  FolderOpen,
-  ClipboardCopy,
 } from 'lucide-react';
 import type { ConnectionProfile } from '../types/connection';
 import { downloadRdpFile, generateFreeRdpCommand } from '../utils/rdpGenerator';
@@ -44,7 +39,7 @@ import {
   mapMouseButtonToRdp,
   shouldSendUnicode,
 } from '../utils/scancodes';
-import { extractFilesFromDataTransfer, formatBytesTr } from '../utils/rdpClipboard';
+import { extractFilesFromDataTransfer } from '../utils/rdpClipboard';
 import { useRdpClipboard, type ClipboardToastKind } from '../hooks/useRdpClipboard';
 
 interface RdpSessionViewProps {
@@ -199,28 +194,12 @@ export function RdpSessionView({
   const [tcpChecking, setTcpChecking] = useState(false);
   const [tcpNote, setTcpNote] = useState<string | null>(null);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
-  const [downloadModalOpen, setDownloadModalOpen] = useState(false);
-  const [openingShare, setOpeningShare] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
 
   useEffect(() => {
     stateRef.current = state;
     isConnectedRef.current = state === 'connected';
-    if (state !== 'connected') {
-      setDownloadModalOpen(false);
-    }
   }, [state]);
-
-  useEffect(() => {
-    if (!downloadModalOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setDownloadModalOpen(false);
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [downloadModalOpen]);
 
   const layout = getKeyboardLayoutOption(profile.rdp?.keyboardLayout ?? 'tr-q');
 
@@ -234,35 +213,6 @@ export function RdpSessionView({
       toastTimerRef.current = null;
     }, duration);
   }, []);
-
-  const handleOpenRemoteShare = useCallback(
-    async (share: 'C$' | 'D$' | 'Users' | '') => {
-      const targetLabel = share ? `\\\\${profile.host}\\${share}` : `\\\\${profile.host}`;
-      setOpeningShare(share || 'root');
-      try {
-        const res = await fetch('/api/rdp-clipboard/open-share', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ host: profile.host, share }),
-        });
-        const data = (await res.json().catch(() => null)) as { ok?: boolean; message?: string } | null;
-        if (!res.ok || !data?.ok) {
-          showToast('warn', data?.message || `${targetLabel} açılamadı.`);
-          return;
-        }
-        showToast(
-          'info',
-          `${targetLabel} Windows Gezgini'nde açılıyor. İstediğiniz dosya/klasörü kopyalayıp bilgisayarınıza yapıştırabilirsiniz.`,
-          4500
-        );
-      } catch {
-        showToast('warn', `${targetLabel} açılırken yerel köprü servisine ulaşılamadı.`);
-      } finally {
-        setOpeningShare(null);
-      }
-    },
-    [profile.host, showToast]
-  );
 
   const clearResizeTimers = useCallback(() => {
     if (resizeTimerRef.current) {
@@ -981,27 +931,32 @@ export function RdpSessionView({
                 <span>Dosya Gönder</span>
               </button>
 
-              <button
-                type="button"
-                onClick={() => setDownloadModalOpen(true)}
-                title="Uzak sunucudan dosya veya klasör kopyala / indir"
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  clipboard.remoteFileCount > 0
-                    ? 'border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-900/70'
-                    : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
-                }`}
-              >
-                {clipboard.isPullingRemote ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Download className="w-3.5 h-3.5" />
-                )}
-                <span>
-                  {clipboard.remoteFileCount > 0
-                    ? `Dosya İndir (${clipboard.remoteFileCount})`
-                    : 'Dosya İndir'}
-                </span>
-              </button>
+              {clipboard.remoteFileCount > 0 && (
+                <button
+                  type="button"
+                  disabled={clipboard.isPullingRemote}
+                  onClick={clipboard.handlePullButtonClick}
+                  title={
+                    clipboard.remoteStageReady
+                      ? 'Uzak panodaki dosya/klasör zaten yerel panoya alındı; isterseniz dosya veya ZIP olarak indirin'
+                      : 'Uzak panoda kopyalanan dosya/klasörleri yerel bilgisayarınıza alın'
+                  }
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-900/70 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+                >
+                  {clipboard.isPullingRemote ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {clipboard.isPullingRemote
+                      ? 'Alınıyor...'
+                      : clipboard.remoteStageReady
+                        ? `İndir (${clipboard.remoteFileCount})`
+                        : `Uzak Panoyu Al (${clipboard.remoteFileCount})`}
+                  </span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -1275,160 +1230,6 @@ export function RdpSessionView({
           </div>
         )}
       </div>
-
-      {/* Dosya / Klasör İndir Penceresi */}
-      {downloadModalOpen && state === 'connected' && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-[1px] flex items-center justify-center p-4"
-          onClick={() => setDownloadModalOpen(false)}
-        >
-          <div
-            className="w-full max-w-lg rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl overflow-hidden"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 dark:border-slate-800">
-              <div className="flex items-center gap-2 min-w-0">
-                <Download className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                  Dosya / Klasör İndir · {profile.host}
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setDownloadModalOpen(false)}
-                aria-label="Kapat"
-                className="p-1 rounded-lg text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="p-4 space-y-4 text-xs">
-              {/* Bölüm 1: Uzak Panodan Al */}
-              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 p-3 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-slate-800 dark:text-slate-100">
-                    Uzak Panodaki Dosya / Klasörler
-                  </span>
-                  {clipboard.remoteFileCount > 0 && (
-                    <span className="font-mono tabular-nums text-[11px] text-emerald-700 dark:text-emerald-300">
-                      {clipboard.remoteFileCount} öğe · {formatBytesTr(clipboard.remoteTotalBytes)}
-                    </span>
-                  )}
-                </div>
-
-                {clipboard.remoteFiles.length > 0 ? (
-                  <div className="max-h-40 overflow-y-auto divide-y divide-slate-200 dark:divide-slate-800 rounded-md border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
-                    {clipboard.remoteFiles.map((item) => (
-                      <div
-                        key={`${item.index}-${item.path}`}
-                        className="flex items-center justify-between gap-2 px-2.5 py-1.5"
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          {item.isDirectory ? (
-                            <Folder className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                          ) : (
-                            <FileText className="w-3.5 h-3.5 text-blue-500 shrink-0" />
-                          )}
-                          <span className="truncate text-slate-800 dark:text-slate-100">
-                            {item.path}
-                          </span>
-                        </div>
-                        <span className="font-mono tabular-nums text-[11px] text-slate-500 shrink-0">
-                          {item.isDirectory ? 'Klasör' : formatBytesTr(item.size)}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
-                    Henüz uzak panoda dosya veya klasör algılanmadı. Uzak masaüstünde istediğiniz
-                    dosya veya klasöre <strong className="text-slate-800 dark:text-slate-200">Sağ Tık → Kopyala</strong>{' '}
-                    (veya <strong className="text-slate-800 dark:text-slate-200">Ctrl+C</strong>) yapıp tekrar bu pencereye dönün.
-                  </p>
-                )}
-
-                {clipboard.remoteLastError && (
-                  <div className="px-2.5 py-2 rounded-md border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-200">
-                    {clipboard.remoteLastError}
-                  </div>
-                )}
-
-                {clipboard.remoteStageReady && (
-                  <div className="px-2.5 py-2 rounded-md border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-200">
-                    Yerel panoya kopyalandı. Şimdi kendi bilgisayarınızda istediğiniz klasöre gidip{' '}
-                    <strong>Ctrl+V</strong> yapabilirsiniz.
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={clipboard.isPullingRemote || clipboard.remoteFileCount === 0}
-                    onClick={() => void clipboard.copyRemoteToLocalClipboard()}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-                  >
-                    {clipboard.isPullingRemote ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <ClipboardCopy className="w-3.5 h-3.5" />
-                    )}
-                    <span>Yerel Panoya Kopyala (Ctrl+V)</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={clipboard.isPullingRemote || clipboard.remoteFileCount === 0}
-                    onClick={() => void clipboard.downloadRemoteFiles()}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>
-                      {clipboard.remoteFileCount > 1 ? 'ZIP Olarak İndir' : 'Bilgisayara İndir'}
-                    </span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Bölüm 2: Doğrudan Windows Paylaşımından Seç (masaüstü uygulaması) */}
-              {clipboard.canUseDesktopClipboard && (
-                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 p-3 space-y-2.5">
-                  <div className="font-semibold text-slate-800 dark:text-slate-100">
-                    Windows Paylaşımında Dosya / Klasör Seç
-                  </div>
-                  <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
-                    Uzak sunucuda ağ paylaşımı açıksa klasörü doğrudan Windows Gezgini&apos;nde açıp
-                    istediğiniz dosya veya klasörü seçerek yerel bilgisayarınıza{' '}
-                    <strong className="text-slate-800 dark:text-slate-200">Ctrl+C / Ctrl+V</strong> ile alabilirsiniz.
-                  </p>
-                  <div className="flex flex-wrap items-center gap-2">
-                    {(['C$', 'Users', 'D$', ''] as const).map((shareKey) => {
-                      const label = shareKey ? `\\\\${profile.host}\\${shareKey}` : `\\\\${profile.host}`;
-                      const stateKey = shareKey || 'root';
-                      return (
-                        <button
-                          key={stateKey}
-                          type="button"
-                          disabled={openingShare !== null}
-                          onClick={() => void handleOpenRemoteShare(shareKey)}
-                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer disabled:opacity-60"
-                        >
-                          {openingShare === stateKey ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <FolderOpen className="w-3.5 h-3.5 text-amber-500" />
-                          )}
-                          <span>{label}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }
