@@ -687,6 +687,63 @@ async function startServer(): Promise<void> {
     }
   }
 
+  function resolveWindowsPowerShellPath(): string {
+    const sysRoot = process.env.SystemRoot || process.env.WINDIR;
+    if (sysRoot) {
+      const full = path.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      if (fs.existsSync(full)) return full;
+    }
+    return 'powershell.exe';
+  }
+
+  function runPowerShellClipboard(
+    psScript: string,
+    payloadPath: string,
+    payloadContent: string,
+    envKey: string
+  ): Promise<void> {
+    fs.mkdirSync(path.dirname(payloadPath), { recursive: true });
+    fs.writeFileSync(payloadPath, payloadContent, 'utf8');
+    const psExe = resolveWindowsPowerShellPath();
+
+    const runOnce = () =>
+      new Promise<void>((resolve, reject) => {
+        execFile(
+          psExe,
+          ['-NoProfile', '-STA', '-NonInteractive', '-Command', psScript],
+          {
+            env: { ...process.env, [envKey]: payloadPath },
+            windowsHide: true,
+            timeout: 10000,
+          },
+          (err, _stdout, stderr) => {
+            if (err) {
+              reject(new Error((stderr || err.message || 'Windows pano işlemi başarısız').trim()));
+            } else {
+              resolve();
+            }
+          }
+        );
+      });
+
+    return runOnce()
+      .catch(async () => {
+        await new Promise((r) => setTimeout(r, 150));
+        return runOnce();
+      })
+      .catch(async () => {
+        await new Promise((r) => setTimeout(r, 350));
+        return runOnce();
+      })
+      .finally(() => {
+        try {
+          if (fs.existsSync(payloadPath)) fs.unlinkSync(payloadPath);
+        } catch {
+          // yok say
+        }
+      });
+  }
+
   function setWindowsClipboardFileDropList(pathsToCopy: string[], listFilePath: string): Promise<void> {
     const psScript = [
       "$ErrorActionPreference = 'Stop'",
@@ -699,40 +756,19 @@ async function startServer(): Promise<void> {
       '[System.Windows.Forms.Clipboard]::SetFileDropList($sc)',
     ].join('; ');
 
-    fs.writeFileSync(listFilePath, JSON.stringify(pathsToCopy), 'utf8');
+    return runPowerShellClipboard(psScript, listFilePath, JSON.stringify(pathsToCopy), 'FREMOTE_CLIP_LIST');
+  }
 
-    const runOnce = () =>
-      new Promise<void>((resolve, reject) => {
-        execFile(
-          'powershell.exe',
-          ['-NoProfile', '-STA', '-NonInteractive', '-Command', psScript],
-          {
-            env: { ...process.env, FREMOTE_CLIP_LIST: listFilePath },
-            windowsHide: true,
-            timeout: 10000,
-          },
-          (err, _stdout, stderr) => {
-            if (err) {
-              reject(new Error((stderr || err.message || 'SetFileDropList başarısız').trim()));
-            } else {
-              resolve();
-            }
-          }
-        );
-      });
+  function setWindowsClipboardText(text: string): Promise<void> {
+    const textFilePath = path.resolve(RDP_CLIPBOARD_STAGE_ROOT, `text-${crypto.randomUUID()}.txt`);
+    const psScript = [
+      "$ErrorActionPreference = 'Stop'",
+      'Add-Type -AssemblyName System.Windows.Forms',
+      '$txt = [System.IO.File]::ReadAllText($env:FREMOTE_CLIP_TEXT, [System.Text.Encoding]::UTF8)',
+      '[System.Windows.Forms.Clipboard]::SetText($txt)',
+    ].join('; ');
 
-    return runOnce()
-      .catch(async () => {
-        await new Promise((r) => setTimeout(r, 180));
-        return runOnce();
-      })
-      .finally(() => {
-        try {
-          if (fs.existsSync(listFilePath)) fs.unlinkSync(listFilePath);
-        } catch {
-          // yok say
-        }
-      });
+    return runPowerShellClipboard(psScript, textFilePath, text, 'FREMOTE_CLIP_TEXT');
   }
 
   app.get('/api/rdp-clipboard/capabilities', (req, res) => {
@@ -742,6 +778,37 @@ async function startServer(): Promise<void> {
       canStageLocalClipboard: IS_DESKTOP && process.platform === 'win32' && loopback,
       platform: process.platform,
     });
+  });
+
+  app.post('/api/rdp-clipboard/text', express.json({ limit: '10mb' }), async (req, res) => {
+    if (!IS_DESKTOP || process.platform !== 'win32') {
+      res.status(501).json({
+        ok: false,
+        fallback: 'browser',
+        message: 'Doğrudan işletim sistemi metin panosu yalnızca Windows masaüstü uygulamasında kullanılabilir.',
+      });
+      return;
+    }
+    if (!isLoopbackAddress(req.socket.remoteAddress) || !isAllowedOrigin(req as unknown as http.IncomingMessage)) {
+      res.status(403).json({ ok: false, message: 'Bu uç yalnızca yerel uygulama penceresinden çağrılabilir.' });
+      return;
+    }
+    const text = req.body?.text;
+    if (typeof text !== 'string') {
+      res.status(400).json({ ok: false, message: 'Geçersiz pano metni.' });
+      return;
+    }
+    if (Buffer.byteLength(text, 'utf8') > 5 * 1024 * 1024) {
+      res.status(413).json({ ok: false, message: 'Pano metni 5 MB sınırını aşıyor.' });
+      return;
+    }
+    try {
+      await setWindowsClipboardText(text);
+      res.json({ ok: true });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Metin yerel panoya yazılamadı.';
+      res.status(500).json({ ok: false, message });
+    }
   });
 
   app.post('/api/rdp-clipboard/stage', express.json({ limit: '50mb' }), async (req, res) => {

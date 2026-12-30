@@ -91,17 +91,55 @@ export function extractTextFromClipboardData(data: ClipboardData): string | null
   try {
     if (data.isEmpty()) return null;
     const items = data.items();
+    let htmlFallback: string | null = null;
     for (const item of items) {
-      const mime = item.mimeType();
+      const mime = String(item.mimeType() || '').toLowerCase();
       const val = item.value();
       item.free();
-      if (mime === 'text/plain' && typeof val === 'string') {
-        return val;
+      if (mime.startsWith('text/plain')) {
+        if (typeof val === 'string') return val;
+        if (val instanceof Uint8Array || val instanceof ArrayBuffer || ArrayBuffer.isView(val)) {
+          return new TextDecoder('utf-8').decode(normalizeToUint8Array(val));
+        }
+      } else if (mime.startsWith('text/html') && htmlFallback === null && typeof val === 'string') {
+        htmlFallback = val;
       }
     }
-    return null;
+    return htmlFallback;
   } catch {
     return null;
+  }
+}
+
+/**
+ * navigator.clipboard.writeText reddedildiğinde (ör. odak dışı WebView2 callback'i)
+ * gizli textarea + execCommand('copy') ile yedek kopyalama dener.
+ */
+export function copyTextWithExecCommandFallback(text: string): boolean {
+  try {
+    const activeEl = document.activeElement as HTMLElement | null;
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.top = '0';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    if (activeEl && typeof activeEl.focus === 'function') {
+      try {
+        activeEl.focus({ preventScroll: true });
+      } catch {
+        // yok say
+      }
+    }
+    return ok;
+  } catch {
+    return false;
   }
 }
 
