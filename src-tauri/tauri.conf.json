@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:3000",
-    "beforeBuildCommand": "npm run build && npm run build:sidecar",
+    "beforeBuildCommand": "npm run build && npm run build:server && npm run build:sidecar",
     "frontendDist": "../dist"
   },
   "app": {

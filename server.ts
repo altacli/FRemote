@@ -2255,8 +2255,22 @@ async function startServer(): Promise<void> {
     });
     app.use(vite.middlewares);
   } else if (fs.existsSync(path.join(DIST_DIR, 'index.html'))) {
-    app.use(express.static(DIST_DIR));
+    const setNoCacheHtmlHeaders = (res: express.Response) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+    };
+    app.use(
+      express.static(DIST_DIR, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html')) {
+            setNoCacheHtmlHeaders(res);
+          }
+        },
+      }),
+    );
     app.get('*', (_req, res) => {
+      setNoCacheHtmlHeaders(res);
       res.sendFile(path.join(DIST_DIR, 'index.html'));
     });
   } else {

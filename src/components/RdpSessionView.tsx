@@ -42,11 +42,31 @@ import {
 } from '../utils/scancodes';
 import {
   buildTextClipboardData,
+  encodeFileSizeUint64LE,
+  extractFilesFromDataTransfer,
   extractTextFromClipboardData,
+  FILECONTENTS_RANGE,
+  FILECONTENTS_SIZE,
   formatBytesTr,
   MAX_TRANSFER_FILE_BYTES,
   sanitizeTransferFileName,
 } from '../utils/rdpClipboard';
+
+interface StagedLocalFile {
+  name: string;
+  size: number;
+  lastModified: number;
+  bytes: Uint8Array;
+}
+
+interface RemoteFileContentsRequest {
+  streamId: number;
+  index: number;
+  flags: number;
+  position?: number | bigint;
+  size?: number;
+  dataId?: number;
+}
 
 interface RdpSessionViewProps {
   profile: ConnectionProfile;
@@ -187,6 +207,11 @@ export function RdpSessionView({
   const lastLocalTextRef = useRef<string>('');
   const lastRequestedSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
   const stateRef = useRef<RdpState>('idle');
+  const stagedFilesRef = useRef<StagedLocalFile[]>([]);
+  const pendingAutoPasteRef = useRef(false);
+  const autoPasteTimerRef = useRef<number | null>(null);
+  const ctrlVFallbackTimerRef = useRef<number | null>(null);
+  const lastCompletedToastRef = useRef<{ name: string; at: number }>({ name: '', at: 0 });
 
   const [state, setState] = useState<RdpState>('idle');
   const [statusMessage, setStatusMessage] = useState<string>('Hazır');
@@ -233,12 +258,25 @@ export function RdpSessionView({
     }
   }, []);
 
+  const clearClipboardTimers = useCallback(() => {
+    if (autoPasteTimerRef.current) {
+      window.clearTimeout(autoPasteTimerRef.current);
+      autoPasteTimerRef.current = null;
+    }
+    if (ctrlVFallbackTimerRef.current) {
+      window.clearTimeout(ctrlVFallbackTimerRef.current);
+      ctrlVFallbackTimerRef.current = null;
+    }
+    pendingAutoPasteRef.current = false;
+  }, []);
+
   useEffect(() => {
     return () => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
       clearResizeTimers();
+      clearClipboardTimers();
     };
-  }, [clearResizeTimers]);
+  }, [clearClipboardTimers, clearResizeTimers]);
 
   const readActiveSessionSize = useCallback((): { width: number; height: number } | null => {
     const session = sessionRef.current;
@@ -405,11 +443,42 @@ export function RdpSessionView({
     [showToast]
   );
 
-  // Dosyayı CLIPRDR (initiate_file_copy) üzerinden uzak masaüstü panosuna gönder
+  const sendTransaction = useCallback((build: (tx: InputTransaction) => void) => {
+    const session = sessionRef.current;
+    if (!session || stateRef.current !== 'connected') return;
+    const tx = new InputTransaction();
+    try {
+      build(tx);
+      session.applyInputs(tx);
+    } finally {
+      tx.free();
+    }
+  }, []);
+
+  const sendCtrlVKeys = useCallback(() => {
+    sendTransaction((tx) => {
+      tx.addEvent(DeviceEvent.keyPressed(0x1d));
+      tx.addEvent(DeviceEvent.keyPressed(0x2f));
+      tx.addEvent(DeviceEvent.keyReleased(0x2f));
+      tx.addEvent(DeviceEvent.keyReleased(0x1d));
+    });
+  }, [sendTransaction]);
+
+  const flushPendingAutoPaste = useCallback(() => {
+    if (autoPasteTimerRef.current) {
+      window.clearTimeout(autoPasteTimerRef.current);
+      autoPasteTimerRef.current = null;
+    }
+    if (!pendingAutoPasteRef.current) return;
+    pendingAutoPasteRef.current = false;
+    sendCtrlVKeys();
+  }, [sendCtrlVKeys]);
+
+  // Dosyayı CLIPRDR (initiate_file_copy + gecikmeli submit_file_contents) üzerinden uzak masaüstüne aktar
   const sendFilesToRemoteClipboard = useCallback(
-    async (files: FileList | File[]) => {
+    async (files: FileList | File[], autoPasteAfter = false) => {
       const session = sessionRef.current;
-      if (!session || state !== 'connected') {
+      if (!session || stateRef.current !== 'connected') {
         showToast('warn', 'Dosya göndermek için önce RDP bağlantısı kurun.');
         return;
       }
@@ -417,7 +486,7 @@ export function RdpSessionView({
       const fileArr = Array.from(files);
       if (fileArr.length === 0) return;
 
-      const validFiles: Array<{ name: string; size: number; bytes: Uint8Array }> = [];
+      const validFiles: StagedLocalFile[] = [];
       for (const file of fileArr) {
         if (file.size > MAX_TRANSFER_FILE_BYTES) {
           showToast('warn', `${file.name} 25 MB sınırını aşıyor ve atlandı.`);
@@ -426,7 +495,8 @@ export function RdpSessionView({
         const buf = await file.arrayBuffer();
         validFiles.push({
           name: sanitizeTransferFileName(file.name),
-          size: file.size,
+          size: Math.max(0, Math.trunc(file.size)),
+          lastModified: Math.trunc(file.lastModified || Date.now()),
           bytes: new Uint8Array(buf),
         });
       }
@@ -434,30 +504,55 @@ export function RdpSessionView({
       if (validFiles.length === 0) return;
 
       try {
-        // IronRDP CLIPRDR dosya aktarımı uzantısı (initiate_file_copy)
-        const payload = validFiles.map((f) => ({
+        // Dosya içeriklerini yerel bellekte beklet; uzak Explorer Paste istediğinde
+        // file_contents_request_callback -> submit_file_contents ile parça parça gönderilir.
+        stagedFilesRef.current = validFiles;
+
+        // IronRDP WASM initiate_file_copy yalnızca metadata nesneleri bekler
+        const descriptors = validFiles.map((f) => ({
           name: f.name,
           size: f.size,
-          data: f.bytes,
+          lastModified: f.lastModified,
+          isDirectory: false,
         }));
-        session.invokeExtension(new Extension('initiate_file_copy', payload));
+        session.invokeExtension(new Extension('initiate_file_copy', descriptors));
+
         const totalSize = validFiles.reduce((acc, f) => acc + f.size, 0);
-        showToast(
-          'ok',
-          `${validFiles.length} dosya (${formatBytesTr(totalSize)}) uzak panoya gönderildi. Uzakta Ctrl+V ile yapıştırın.`,
-          5000
-        );
+        if (autoPasteAfter) {
+          pendingAutoPasteRef.current = true;
+          if (autoPasteTimerRef.current) {
+            window.clearTimeout(autoPasteTimerRef.current);
+          }
+          // FormatListResponse gecikirse 350ms sonra Ctrl+V tuşunu yine de gönder
+          autoPasteTimerRef.current = window.setTimeout(() => {
+            flushPendingAutoPaste();
+          }, 350);
+          showToast(
+            'info',
+            `${validFiles.length} dosya (${formatBytesTr(totalSize)}) uzak masaüstüne yapıştırılıyor...`,
+            3500
+          );
+        } else {
+          showToast(
+            'ok',
+            `${validFiles.length} dosya (${formatBytesTr(totalSize)}) uzak panoya alındı. Uzakta Ctrl+V veya Sağ Tık → Yapıştır kullanın.`,
+            5000
+          );
+        }
       } catch {
+        stagedFilesRef.current = [];
+        pendingAutoPasteRef.current = false;
         // Yedek yol: Dosya metin ise panoya metin olarak aktar; ikili dosya için bilgi ver
         if (
           validFiles.length === 1 &&
           validFiles[0].size <= 2 * 1024 * 1024 &&
-          /^(text\/|application\/(json|xml|javascript))|\.(txt|csv|log|md|json|xml|sql|ps1|bat|sh|ini|cfg|conf|yml|yaml)$/i.test(
+          /\.(txt|csv|log|md|json|xml|sql|ps1|bat|sh|ini|cfg|conf|yml|yaml)$/i.test(
             validFiles[0].name
           )
         ) {
           const text = new TextDecoder('utf-8').decode(validFiles[0].bytes);
           await pushTextToRemoteClipboard(text, false);
+          if (autoPasteAfter) sendCtrlVKeys();
           showToast(
             'info',
             `Uzak sunucu dosya kanalını kabul etmediği için ${validFiles[0].name} içeriği metin panosuna aktarıldı.`,
@@ -472,11 +567,13 @@ export function RdpSessionView({
         }
       }
     },
-    [pushTextToRemoteClipboard, showToast, state]
+    [flushPendingAutoPaste, pushTextToRemoteClipboard, sendCtrlVKeys, showToast]
   );
 
   const disconnect = useCallback(() => {
     clearResizeTimers();
+    clearClipboardTimers();
+    stagedFilesRef.current = [];
     const active = sessionRef.current;
     sessionRef.current = null;
     if (active) {
@@ -494,7 +591,7 @@ export function RdpSessionView({
     }
     setState('disconnected');
     setStatusMessage('RDP oturumu sonlandırıldı.');
-  }, [clearResizeTimers]);
+  }, [clearClipboardTimers, clearResizeTimers]);
 
   const connect = useCallback(async (overrideSize?: { width: number; height: number }) => {
     const canvas = canvasRef.current;
@@ -607,8 +704,105 @@ export function RdpSessionView({
           });
       });
 
-      // Türkçe klavye düzenini (TR-Q 0x041F / TR-F 0x1041F) oturuma bildir
-      builder.extension(new Extension('keyboard_layout', parseInt(layout.rdpHex, 16)));
+      // Uzak masaüstünden yerel bilgisayara dosya kopyalama bildirimi
+      builder.extension(
+        new Extension('files_available_callback', (files: Array<{ name?: string; size?: number }>) => {
+          if (Array.isArray(files) && files.length > 0) {
+            showToast('info', `Uzak panoda ${files.length} dosya kopyalandı.`);
+          }
+        })
+      );
+
+      // Uzak Windows Explorer yapıştırma istediğinde dosya boyutunu ve içeriğini gönder (MS-RDPECLIP)
+      builder.extension(
+        new Extension('file_contents_request_callback', (req: RemoteFileContentsRequest) => {
+          const activeSession = sessionRef.current;
+          if (!activeSession || !req) return;
+
+          const streamId = Number(req.streamId);
+          const fileIndex = Number(req.index);
+          const flags = Number(req.flags);
+          const staged = stagedFilesRef.current[fileIndex];
+
+          const sendResponse = (isError: boolean, data: Uint8Array) => {
+            try {
+              activeSession.invokeExtension(
+                new Extension('submit_file_contents', {
+                  stream_id: streamId,
+                  is_error: isError,
+                  data,
+                })
+              );
+            } catch {
+              // Oturum kapanmış olabilir
+            }
+          };
+
+          if (!staged) {
+            sendResponse(true, new Uint8Array(0));
+            return;
+          }
+
+          if ((flags & FILECONTENTS_SIZE) !== 0) {
+            sendResponse(false, encodeFileSizeUint64LE(staged.size));
+            return;
+          }
+
+          if ((flags & FILECONTENTS_RANGE) !== 0) {
+            const start = Math.max(0, Math.trunc(Number(req.position ?? 0)));
+            const reqLen = Math.max(0, Math.trunc(Number(req.size ?? 0)));
+            const end = Math.min(staged.bytes.byteLength, start + reqLen);
+            const chunk =
+              start <= staged.bytes.byteLength
+                ? staged.bytes.slice(start, end)
+                : new Uint8Array(0);
+            sendResponse(false, chunk);
+
+            if (end >= staged.bytes.byteLength) {
+              const now = Date.now();
+              if (
+                lastCompletedToastRef.current.name !== staged.name ||
+                now - lastCompletedToastRef.current.at > 1500
+              ) {
+                lastCompletedToastRef.current = { name: staged.name, at: now };
+                showToast('ok', `${staged.name} (${formatBytesTr(staged.size)}) uzak masaüstüne aktarıldı.`);
+              }
+            }
+            return;
+          }
+
+          sendResponse(true, new Uint8Array(0));
+        })
+      );
+
+      // FormatListResponse geldiğinde bekleyen otomatik Ctrl+V işlemini tamamla
+      builder.extension(
+        new Extension('format_list_response_callback', (accepted: unknown) => {
+          const isRejected = accepted === false || accepted === 'fail';
+          if (isRejected) {
+            if (autoPasteTimerRef.current) {
+              window.clearTimeout(autoPasteTimerRef.current);
+              autoPasteTimerRef.current = null;
+            }
+            pendingAutoPasteRef.current = false;
+            showToast(
+              'warn',
+              'Uzak Windows sunucusu pano dosya aktarımını reddetti (grup ilkesi veya RDP ayarı kapalı olabilir).'
+            );
+            return;
+          }
+          if (pendingAutoPasteRef.current) {
+            flushPendingAutoPaste();
+          }
+        })
+      );
+
+      // Eksik callback uyarılarını önlemek için hafif kanca kayıtları
+      builder.extension(new Extension('file_contents_response_callback', () => {}));
+      builder.extension(new Extension('lock_callback', () => {}));
+      builder.extension(new Extension('unlock_callback', () => {}));
+      builder.extension(new Extension('locks_expired_callback', () => {}));
+
       builder.extension(new Extension('enable_credssp', true));
 
       const session = await builder.connect();
@@ -648,7 +842,7 @@ export function RdpSessionView({
       setErrorDetail(msg);
       setStatusMessage('Bağlantı kurulamadı');
     }
-  }, [disconnect, layout.rdpHex, onMarkConnected, profile, pushTextToRemoteClipboard, readActiveSessionSize, showToast]);
+  }, [disconnect, flushPendingAutoPaste, onMarkConnected, profile, pushTextToRemoteClipboard, readActiveSessionSize, showToast]);
 
   useEffect(() => {
     connectRef.current = connect;
@@ -675,44 +869,54 @@ export function RdpSessionView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [profile.id]);
 
-  // Tarayıcı yerel paste olayını yakala (kelime veya Explorer'dan kopyalanan dosya!)
+  // Tarayıcı/WebView2 yerel paste olayını yakala (metin veya Explorer'dan Ctrl+C ile kopyalanan dosya)
   useEffect(() => {
     if (!isActiveTab || state !== 'connected') return;
 
     const handleNativePaste = (e: ClipboardEvent) => {
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
         return;
       }
 
-      const files = e.clipboardData?.files;
-      if (files && files.length > 0) {
+      if (ctrlVFallbackTimerRef.current) {
+        window.clearTimeout(ctrlVFallbackTimerRef.current);
+        ctrlVFallbackTimerRef.current = null;
+      }
+
+      const files = extractFilesFromDataTransfer(e.clipboardData);
+      if (files.length > 0) {
         e.preventDefault();
-        void sendFilesToRemoteClipboard(files);
+        e.stopPropagation();
+        void sendFilesToRemoteClipboard(files, true);
         return;
       }
 
       const text = e.clipboardData?.getData('text/plain');
       if (text) {
         e.preventDefault();
+        e.stopPropagation();
         void pushTextToRemoteClipboard(text, false).then((ok) => {
           if (ok) {
-            // Metin aktarıldıktan sonra uzak uygulamaya Ctrl+V tuş kombinasyonunu gönder
-            sendTransaction((tx) => {
-              tx.addEvent(DeviceEvent.keyPressed(0x1d));
-              tx.addEvent(DeviceEvent.keyPressed(0x2f));
-              tx.addEvent(DeviceEvent.keyReleased(0x2f));
-              tx.addEvent(DeviceEvent.keyReleased(0x1d));
-            });
+            sendCtrlVKeys();
           }
         });
+        return;
       }
+
+      // Yerel panoda metin/dosya yoksa uzak oturumda zaten kopyalanmış veriyi yapıştır
+      sendCtrlVKeys();
     };
 
     window.addEventListener('paste', handleNativePaste);
     return () => window.removeEventListener('paste', handleNativePaste);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isActiveTab, state, pushTextToRemoteClipboard, sendFilesToRemoteClipboard]);
+  }, [isActiveTab, state, pushTextToRemoteClipboard, sendCtrlVKeys, sendFilesToRemoteClipboard]);
 
   useEffect(() => {
     const onFsChange = () => {
@@ -764,17 +968,6 @@ export function RdpSessionView({
     }
   }, [isActiveTab, state]);
 
-  const sendTransaction = (build: (tx: InputTransaction) => void) => {
-    const session = sessionRef.current;
-    if (!session || state !== 'connected') return;
-    const tx = new InputTransaction();
-    try {
-      build(tx);
-      session.applyInputs(tx);
-    } finally {
-      tx.free();
-    }
-  };
 
   const getCanvasCoords = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
@@ -799,6 +992,7 @@ export function RdpSessionView({
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (state !== 'connected') return;
     e.preventDefault();
+    e.stopPropagation();
     canvasRef.current?.focus();
     const { x, y } = getCanvasCoords(e);
     const btn = mapMouseButtonToRdp(e.button);
@@ -811,8 +1005,13 @@ export function RdpSessionView({
   const handleMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (state !== 'connected') return;
     e.preventDefault();
+    e.stopPropagation();
+    const { x, y } = getCanvasCoords(e);
     const btn = mapMouseButtonToRdp(e.button);
-    sendTransaction((tx) => tx.addEvent(DeviceEvent.mouseButtonReleased(btn)));
+    sendTransaction((tx) => {
+      tx.addEvent(DeviceEvent.mouseMove(x, y));
+      tx.addEvent(DeviceEvent.mouseButtonReleased(btn));
+    });
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
@@ -830,34 +1029,17 @@ export function RdpSessionView({
   const handleKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
     if (state !== 'connected') return;
 
-    // Ctrl+V / Cmd+V sırasında yerel panoyu önceden uzak masaüstüne aktar
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
-      e.preventDefault();
+    // Ctrl+V / Cmd+V sırasında preventDefault çağırmadan tarayıcının yerel paste olayına
+    // izin ver; böylece Explorer'dan kopyalanan dosyalar (clipboardData.files) yakalanır.
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'v') {
       e.stopPropagation();
-      const sendCtrlVKeys = () => {
-        sendTransaction((tx) => {
-          tx.addEvent(DeviceEvent.keyPressed(0x1d));
-          tx.addEvent(DeviceEvent.keyPressed(0x2f));
-          tx.addEvent(DeviceEvent.keyReleased(0x2f));
-          tx.addEvent(DeviceEvent.keyReleased(0x1d));
-        });
-      };
-
-      if (navigator.clipboard?.readText) {
-        navigator.clipboard
-          .readText()
-          .then(async (text) => {
-            if (text) {
-              await pushTextToRemoteClipboard(text, false);
-            }
-            sendCtrlVKeys();
-          })
-          .catch(() => {
-            sendCtrlVKeys();
-          });
-      } else {
-        sendCtrlVKeys();
+      if (ctrlVFallbackTimerRef.current) {
+        window.clearTimeout(ctrlVFallbackTimerRef.current);
       }
+      ctrlVFallbackTimerRef.current = window.setTimeout(() => {
+        ctrlVFallbackTimerRef.current = null;
+        sendCtrlVKeys();
+      }, 90);
       return;
     }
 
@@ -933,8 +1115,9 @@ export function RdpSessionView({
     e.preventDefault();
     setIsDraggingFile(false);
     if (state !== 'connected') return;
-    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      void sendFilesToRemoteClipboard(e.dataTransfer.files);
+    const droppedFiles = extractFilesFromDataTransfer(e.dataTransfer);
+    if (droppedFiles.length > 0) {
+      void sendFilesToRemoteClipboard(droppedFiles, false);
     }
   };
 
@@ -1176,7 +1359,14 @@ export function RdpSessionView({
           onWheel={handleWheel}
           onKeyDown={handleKeyDown}
           onKeyUp={handleKeyUp}
-          onContextMenu={(e) => e.preventDefault()}
+          onAuxClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
           className={`m-auto shrink-0 outline-none cursor-crosshair ${
             state === 'connected' ? 'block' : 'hidden'
           }`}

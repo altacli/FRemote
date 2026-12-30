@@ -125,11 +125,15 @@ export function shouldSendUnicode(e: KeyboardEvent): boolean {
 export function mapMouseButtonToRdp(domButton: number): number {
   switch (domButton) {
     case 0:
-      return 0; // Sol tık
+      return 0; // Sol tık (PTRFLAGS_BUTTON1 / 0x1000)
     case 1:
-      return 2; // Orta tık
+      return 1; // Orta tık (PTRFLAGS_BUTTON3 / 0x4000)
     case 2:
-      return 1; // Sağ tık
+      return 2; // Sağ tık (PTRFLAGS_BUTTON2 / 0x2000)
+    case 3:
+      return 3; // Geri (X1)
+    case 4:
+      return 4; // İleri (X2)
     default:
       return domButton;
   }

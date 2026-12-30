@@ -48,13 +48,11 @@ const outPath = path.join(binariesDir, outName);
 
 fs.mkdirSync(binariesDir, { recursive: true });
 
-if (!fs.existsSync(serverBundle)) {
-  console.log('dist-server/server.cjs bulunamadı, önce sunucu paketi oluşturuluyor...');
-  execFileSync(process.execPath, [path.join(__dirname, 'build-server.mjs')], {
-    stdio: 'inherit',
-    cwd: rootDir,
-  });
-}
+console.log('Sunucu paketi tazeleniyor (dist-server/server.cjs)...');
+execFileSync(process.execPath, [path.join(__dirname, 'build-server.mjs')], {
+  stdio: 'inherit',
+  cwd: rootDir,
+});
 
 function findNpxCliJs() {
   const candidates = [];
