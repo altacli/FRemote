@@ -60,11 +60,16 @@ interface StagedLocalFile {
 }
 
 interface RemoteFileContentsRequest {
-  streamId: number;
-  index: number;
+  streamId?: number;
+  stream_id?: number;
+  index?: number;
+  fileIndex?: number;
+  file_index?: number;
   flags: number;
   position?: number | bigint;
   size?: number;
+  requestedSize?: number;
+  cbRequested?: number;
   dataId?: number;
 }
 
@@ -206,11 +211,14 @@ export function RdpSessionView({
   const connectRef = useRef<((overrideSize?: { width: number; height: number }) => Promise<void>) | null>(null);
   const lastLocalTextRef = useRef<string>('');
   const lastRequestedSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
+  const lastAutoReconnectSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
   const stateRef = useRef<RdpState>('idle');
   const stagedFilesRef = useRef<StagedLocalFile[]>([]);
   const pendingAutoPasteRef = useRef(false);
   const autoPasteTimerRef = useRef<number | null>(null);
+  const autoPasteCheckTimerRef = useRef<number | null>(null);
   const ctrlVFallbackTimerRef = useRef<number | null>(null);
+  const fileRequestSeenRef = useRef(false);
   const lastCompletedToastRef = useRef<{ name: string; at: number }>({ name: '', at: 0 });
 
   const [state, setState] = useState<RdpState>('idle');
@@ -262,6 +270,10 @@ export function RdpSessionView({
     if (autoPasteTimerRef.current) {
       window.clearTimeout(autoPasteTimerRef.current);
       autoPasteTimerRef.current = null;
+    }
+    if (autoPasteCheckTimerRef.current) {
+      window.clearTimeout(autoPasteCheckTimerRef.current);
+      autoPasteCheckTimerRef.current = null;
     }
     if (ctrlVFallbackTimerRef.current) {
       window.clearTimeout(ctrlVFallbackTimerRef.current);
@@ -339,9 +351,8 @@ export function RdpSessionView({
       const next = measureStageSize(wrapper);
       setStageSize(next);
       const current = readActiveSessionSize();
-      const prev = lastRequestedSizeRef.current;
 
-      if (!force && isSameSize(next, current, 8) && isSameSize(next, prev, 8)) {
+      if (!force && isSameSize(next, current, 8)) {
         return;
       }
 
@@ -379,12 +390,19 @@ export function RdpSessionView({
         return;
       }
 
+      // Aynı hedef boyut için sonsuz yeniden bağlanma döngüsünü önle
+      const canAutoReconnect = force || !isSameSize(next, lastAutoReconnectSizeRef.current, 8);
+
       if (!resizeDispatched) {
-        showToast(
-          'info',
-          `Canlı boyut değişimi desteklenmiyor; ${next.width}×${next.height} çözünürlüğüyle yeniden bağlanılıyor...`,
-          3000
-        );
+        if (!canAutoReconnect) return;
+        lastAutoReconnectSizeRef.current = next;
+        if (announce) {
+          showToast(
+            'info',
+            `Canlı boyut değişimi desteklenmiyor; ${next.width}×${next.height} çözünürlüğüyle yeniden bağlanılıyor...`,
+            3000
+          );
+        }
         void connectRef.current?.(next);
         return;
       }
@@ -402,17 +420,22 @@ export function RdpSessionView({
           applyCanvasDisplaySize();
         }
         if (isSameSize(updated, next, 12)) {
-          showToast('ok', `Ekran çözünürlüğü eşitlendi: ${updated!.width}×${updated!.height}`, 2800);
+          lastAutoReconnectSizeRef.current = { width: 0, height: 0 };
+          if (announce) {
+            showToast('ok', `Ekran çözünürlüğü eşitlendi: ${updated!.width}×${updated!.height}`, 2800);
+          }
           return;
         }
         if (checks < 5) {
           resizeVerifyTimerRef.current = window.setTimeout(pollResize, 250);
           return;
         }
+        if (!canAutoReconnect) return;
+        lastAutoReconnectSizeRef.current = next;
         showToast(
           'info',
-          `Sunucu canlı boyut değişimini uygulamadığı için ${next.width}×${next.height} ile yeniden bağlanılıyor...`,
-          3500
+          `Ekran ${next.width}×${next.height} boyutuna eşitleniyor...`,
+          2500
         );
         void connectRef.current?.(next);
       };
@@ -507,6 +530,7 @@ export function RdpSessionView({
         // Dosya içeriklerini yerel bellekte beklet; uzak Explorer Paste istediğinde
         // file_contents_request_callback -> submit_file_contents ile parça parça gönderilir.
         stagedFilesRef.current = validFiles;
+        fileRequestSeenRef.current = false;
 
         // IronRDP WASM initiate_file_copy yalnızca metadata nesneleri bekler
         const descriptors = validFiles.map((f) => ({
@@ -515,7 +539,16 @@ export function RdpSessionView({
           lastModified: f.lastModified,
           isDirectory: false,
         }));
-        session.invokeExtension(new Extension('initiate_file_copy', descriptors));
+        const invokeRes = session.invokeExtension(new Extension('initiate_file_copy', descriptors));
+        if (invokeRes && typeof (invokeRes as Promise<unknown>).catch === 'function') {
+          (invokeRes as Promise<unknown>).catch((asyncErr: unknown) => {
+            showToast(
+              'warn',
+              `Dosya panoya gönderilemedi: ${asyncErr instanceof Error ? asyncErr.message : String(asyncErr)}`,
+              5500
+            );
+          });
+        }
 
         const totalSize = validFiles.reduce((acc, f) => acc + f.size, 0);
         if (autoPasteAfter) {
@@ -523,25 +556,43 @@ export function RdpSessionView({
           if (autoPasteTimerRef.current) {
             window.clearTimeout(autoPasteTimerRef.current);
           }
-          // FormatListResponse gecikirse 350ms sonra Ctrl+V tuşunu yine de gönder
+          if (autoPasteCheckTimerRef.current) {
+            window.clearTimeout(autoPasteCheckTimerRef.current);
+          }
+          // FormatListResponse gecikirse 450ms sonra Ctrl+V tuşunu yine de gönder
           autoPasteTimerRef.current = window.setTimeout(() => {
             flushPendingAutoPaste();
-          }, 350);
+          }, 450);
+          // Uzak Explorer 2,5 sn içinde dosya verisi istemediyse net bilgi ver
+          autoPasteCheckTimerRef.current = window.setTimeout(() => {
+            autoPasteCheckTimerRef.current = null;
+            if (!fileRequestSeenRef.current && stagedFilesRef.current.length > 0) {
+              showToast(
+                'warn',
+                'Dosya uzak panoya eklendi fakat sunucu dosya verisini istemedi. Hedef klasörün içine tıklayıp tekrar Ctrl+V veya Sağ Tık → Yapıştır deneyin.',
+                6000
+              );
+            }
+          }, 2500);
           showToast(
             'info',
-            `${validFiles.length} dosya (${formatBytesTr(totalSize)}) uzak masaüstüne yapıştırılıyor...`,
-            3500
+            `${validFiles.length} dosya (${formatBytesTr(totalSize)}) uzak panoya gönderiliyor...`,
+            3000
           );
         } else {
           showToast(
             'ok',
-            `${validFiles.length} dosya (${formatBytesTr(totalSize)}) uzak panoya alındı. Uzakta Ctrl+V veya Sağ Tık → Yapıştır kullanın.`,
+            `${validFiles.length} dosya (${formatBytesTr(totalSize)}) uzak panoya alındı. Hedef klasöre tıklayıp Ctrl+V veya Sağ Tık → Yapıştır kullanın.`,
             5000
           );
         }
-      } catch {
+      } catch (err) {
         stagedFilesRef.current = [];
         pendingAutoPasteRef.current = false;
+        const errMsg = err instanceof Error ? err.message : '';
+        if (errMsg) {
+          console.error('RDP initiate_file_copy hatası:', err);
+        }
         // Yedek yol: Dosya metin ise panoya metin olarak aktar; ikili dosya için bilgi ver
         if (
           validFiles.length === 1 &&
@@ -719,23 +770,56 @@ export function RdpSessionView({
           const activeSession = sessionRef.current;
           if (!activeSession || !req) return;
 
-          const streamId = Number(req.streamId);
-          const fileIndex = Number(req.index);
+          fileRequestSeenRef.current = true;
+          if (autoPasteCheckTimerRef.current) {
+            window.clearTimeout(autoPasteCheckTimerRef.current);
+            autoPasteCheckTimerRef.current = null;
+          }
+
+          const streamId = Number(req.streamId ?? req.stream_id);
+          const fileIndex = Number(req.index ?? req.fileIndex ?? req.file_index);
           const flags = Number(req.flags);
           const staged = stagedFilesRef.current[fileIndex];
 
-          const sendResponse = (isError: boolean, data: Uint8Array) => {
-            try {
-              activeSession.invokeExtension(
-                new Extension('submit_file_contents', {
-                  stream_id: streamId,
-                  is_error: isError,
-                  data,
-                })
-              );
-            } catch {
-              // Oturum kapanmış olabilir
-            }
+          const sendResponse = (isError: boolean, data: Uint8Array, completedName?: string, completedSize?: number) => {
+            // WASM RefCell çakışmasını önlemek için yanıtı bir sonraki olay döngüsünde gönder
+            window.setTimeout(() => {
+              if (sessionRef.current !== activeSession || stateRef.current !== 'connected') {
+                return;
+              }
+              try {
+                const res = activeSession.invokeExtension(
+                  new Extension('submit_file_contents', {
+                    stream_id: streamId,
+                    is_error: isError,
+                    data,
+                  })
+                );
+                if (res && typeof (res as Promise<unknown>).catch === 'function') {
+                  (res as Promise<unknown>).catch((asyncErr: unknown) => {
+                    showToast(
+                      'warn',
+                      `Dosya verisi gönderilemedi: ${asyncErr instanceof Error ? asyncErr.message : String(asyncErr)}`,
+                      5500
+                    );
+                  });
+                }
+                if (completedName !== undefined && completedSize !== undefined) {
+                  const now = Date.now();
+                  if (
+                    lastCompletedToastRef.current.name !== completedName ||
+                    now - lastCompletedToastRef.current.at > 1500
+                  ) {
+                    lastCompletedToastRef.current = { name: completedName, at: now };
+                    showToast('ok', `${completedName} (${formatBytesTr(completedSize)}) uzak klasöre aktarıldı.`);
+                  }
+                }
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                console.error('RDP submit_file_contents hatası:', err);
+                showToast('warn', `Dosya aktarımı hatası: ${msg}`, 5500);
+              }
+            }, 0);
           };
 
           if (!staged) {
@@ -750,24 +834,17 @@ export function RdpSessionView({
 
           if ((flags & FILECONTENTS_RANGE) !== 0) {
             const start = Math.max(0, Math.trunc(Number(req.position ?? 0)));
-            const reqLen = Math.max(0, Math.trunc(Number(req.size ?? 0)));
+            const reqLen = Math.max(
+              0,
+              Math.trunc(Number(req.size ?? req.requestedSize ?? req.cbRequested ?? 0))
+            );
             const end = Math.min(staged.bytes.byteLength, start + reqLen);
             const chunk =
               start <= staged.bytes.byteLength
                 ? staged.bytes.slice(start, end)
                 : new Uint8Array(0);
-            sendResponse(false, chunk);
-
-            if (end >= staged.bytes.byteLength) {
-              const now = Date.now();
-              if (
-                lastCompletedToastRef.current.name !== staged.name ||
-                now - lastCompletedToastRef.current.at > 1500
-              ) {
-                lastCompletedToastRef.current = { name: staged.name, at: now };
-                showToast('ok', `${staged.name} (${formatBytesTr(staged.size)}) uzak masaüstüne aktarıldı.`);
-              }
-            }
+            const isDone = end >= staged.bytes.byteLength;
+            sendResponse(false, chunk, isDone ? staged.name : undefined, isDone ? staged.size : undefined);
             return;
           }
 
@@ -775,7 +852,7 @@ export function RdpSessionView({
         })
       );
 
-      // FormatListResponse geldiğinde bekleyen otomatik Ctrl+V işlemini tamamla
+      // FormatListResponse geldiğinde Windows rdpclip.exe kaydı için kısa bir gecikmeyle Ctrl+V gönder
       builder.extension(
         new Extension('format_list_response_callback', (accepted: unknown) => {
           const isRejected = accepted === false || accepted === 'fail';
@@ -783,6 +860,10 @@ export function RdpSessionView({
             if (autoPasteTimerRef.current) {
               window.clearTimeout(autoPasteTimerRef.current);
               autoPasteTimerRef.current = null;
+            }
+            if (autoPasteCheckTimerRef.current) {
+              window.clearTimeout(autoPasteCheckTimerRef.current);
+              autoPasteCheckTimerRef.current = null;
             }
             pendingAutoPasteRef.current = false;
             showToast(
@@ -792,7 +873,12 @@ export function RdpSessionView({
             return;
           }
           if (pendingAutoPasteRef.current) {
-            flushPendingAutoPaste();
+            if (autoPasteTimerRef.current) {
+              window.clearTimeout(autoPasteTimerRef.current);
+            }
+            autoPasteTimerRef.current = window.setTimeout(() => {
+              flushPendingAutoPaste();
+            }, 150);
           }
         })
       );
@@ -940,27 +1026,36 @@ export function RdpSessionView({
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, [requestRemoteResize]);
 
-  // Pencere boyutu veya sol panel değiştiğinde dinamik görünüm boyutunu ve RDP çözünürlüğünü takip et
+  // Pencere köşelerden uzatılıp daraltıldığında veya sol panel değiştiğinde uzak çözünürlüğü otomatik eşitle
   useEffect(() => {
     const wrapper = wrapperRef.current;
-    if (!wrapper || typeof ResizeObserver === 'undefined') return;
+    if (!wrapper) return;
 
-    const observer = new ResizeObserver(() => {
+    const scheduleAutoResize = () => {
+      const rect = wrapper.getBoundingClientRect();
+      if (rect.width < 200 || rect.height < 150) return;
+
       const next = measureStageSize(wrapper);
       setStageSize(next);
       applyCanvasDisplaySize();
+
       if (stateRef.current !== 'connected' || !isActiveTab) return;
-      if ((profile.rdp?.resolution ?? 'fullscreen') !== 'fullscreen') return;
       if (resizeTimerRef.current) window.clearTimeout(resizeTimerRef.current);
       resizeTimerRef.current = window.setTimeout(() => {
-        requestRemoteResize(false, false, false);
-      }, 320);
-    });
-    observer.observe(wrapper);
-    return () => {
-      observer.disconnect();
+        requestRemoteResize(false, false, true);
+      }, 450);
     };
-  }, [applyCanvasDisplaySize, isActiveTab, profile.rdp?.resolution, requestRemoteResize]);
+
+    const observer =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleAutoResize) : null;
+    observer?.observe(wrapper);
+    window.addEventListener('resize', scheduleAutoResize);
+
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', scheduleAutoResize);
+    };
+  }, [applyCanvasDisplaySize, isActiveTab, requestRemoteResize]);
 
   useEffect(() => {
     if (isActiveTab && state === 'connected') {
