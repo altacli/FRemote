@@ -8,6 +8,7 @@ import initIronRdp, {
   IronErrorKind,
   RotationUnit,
   SessionBuilder,
+  setup as setupIronRdpLog,
   type ClipboardData,
   type Session,
 } from 'ironrdp-wasm';
@@ -91,13 +92,74 @@ interface ToastState {
   text: string;
 }
 
+type IronRdpLogListener = (message: string) => void;
+const ironRdpLogListeners = new Set<IronRdpLogListener>();
+let consoleHookInstalled = false;
+
+function installIronRdpConsoleHook() {
+  if (consoleHookInstalled) return;
+  consoleHookInstalled = true;
+  const wrap = (level: 'info' | 'warn' | 'error') => {
+    const orig = console[level].bind(console);
+    console[level] = (...args: unknown[]) => {
+      try {
+        if (ironRdpLogListeners.size > 0) {
+          const text = args
+            .map((arg) => (typeof arg === 'string' ? arg : arg instanceof Error ? arg.message : ''))
+            .filter(Boolean)
+            .join(' ');
+          if (text && /cliprdr|fileclip|file list|skipping file|filegroupdescriptor|format list|format_list|clipboard/i.test(text)) {
+            ironRdpLogListeners.forEach((listener) => listener(text));
+          }
+        }
+      } catch {
+        // log dinleme hatası ana akışı etkilemesin
+      }
+      orig(...args);
+    };
+  };
+  wrap('info');
+  wrap('warn');
+  wrap('error');
+}
+
+function describeCliprdrFailure(rawMessage: string): string {
+  const lower = rawMessage.toLowerCase();
+  if (lower.includes('cb_stream_fileclip_enabled not negotiated')) {
+    return 'Uzak Windows sunucusu dosya panosu akışını (CB_STREAM_FILECLIP_ENABLED) kabul etmedi. Sunucudaki RDP pano/sürücü ilkesini kontrol edin.';
+  }
+  if (lower.includes('not in ready state')) {
+    return 'Uzak pano kanalı (CLIPRDR) henüz hazır değil. Birkaç saniye sonra tekrar deneyin.';
+  }
+  if (lower.includes('absolute path')) {
+    return 'Uzak sunucu mutlak dosya yolunu reddetti (CB_FILECLIP_NO_FILE_PATHS).';
+  }
+  if (lower.includes('exceeding maximum length') || lower.includes('259 character')) {
+    return 'Dosya adı Windows 259 karakter sınırını aşıyor.';
+  }
+  if (lower.includes('empty name') || lower.includes('invalid metadata')) {
+    return 'Dosya bilgisi uzak RDP pano doğrulamasından geçemedi.';
+  }
+  return `Dosya panoya gönderilemedi: ${rawMessage.slice(0, 180)}`;
+}
+
 let wasmInitPromise: Promise<unknown> | null = null;
 function ensureIronRdpWasm() {
   if (!wasmInitPromise) {
-    wasmInitPromise = initIronRdp({ module_or_path: '/wasm/rdp_client_bg.wasm' }).catch((err) => {
-      wasmInitPromise = null;
-      throw err;
-    });
+    wasmInitPromise = initIronRdp({ module_or_path: '/wasm/rdp_client_bg.wasm' })
+      .then((mod) => {
+        installIronRdpConsoleHook();
+        try {
+          setupIronRdpLog('info');
+        } catch {
+          // setup aynı oturumda ikinci kez çağrılırsa yok say
+        }
+        return mod;
+      })
+      .catch((err) => {
+        wasmInitPromise = null;
+        throw err;
+      });
   }
   return wasmInitPromise;
 }
@@ -214,6 +276,10 @@ export function RdpSessionView({
   const lastAutoReconnectSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
   const stateRef = useRef<RdpState>('idle');
   const stagedFilesRef = useRef<StagedLocalFile[]>([]);
+  const stagedFilesAtRef = useRef<number>(0);
+  const fileClipUnsupportedRef = useRef<boolean>(false);
+  const lastCliprdrWarningRef = useRef<string | null>(null);
+  const formatListAckRef = useRef<'ok' | 'rejected' | null>(null);
   const pendingAutoPasteRef = useRef(false);
   const autoPasteTimerRef = useRef<number | null>(null);
   const autoPasteCheckTimerRef = useRef<number | null>(null);
@@ -283,7 +349,25 @@ export function RdpSessionView({
   }, []);
 
   useEffect(() => {
+    const onCliprdrLog: IronRdpLogListener = (msg) => {
+      const lower = msg.toLowerCase();
+      if (lower.includes('cb_stream_fileclip_enabled not negotiated')) {
+        fileClipUnsupportedRef.current = true;
+        lastCliprdrWarningRef.current = msg;
+        return;
+      }
+      if (
+        lower.includes('skipping file') ||
+        lower.includes('file list validation completed with warnings') ||
+        lower.includes('not in ready state') ||
+        lower.includes('rejecting file')
+      ) {
+        lastCliprdrWarningRef.current = msg;
+      }
+    };
+    ironRdpLogListeners.add(onCliprdrLog);
     return () => {
+      ironRdpLogListeners.delete(onCliprdrLog);
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
       clearResizeTimers();
       clearClipboardTimers();
@@ -449,6 +533,8 @@ export function RdpSessionView({
       const session = sessionRef.current;
       if (!session || !text) return false;
       try {
+        stagedFilesRef.current = [];
+        stagedFilesAtRef.current = 0;
         const cbData = buildTextClipboardData(text);
         await session.onClipboardPaste(cbData);
         lastLocalTextRef.current = text;
@@ -526,11 +612,23 @@ export function RdpSessionView({
 
       if (validFiles.length === 0) return;
 
+      if (fileClipUnsupportedRef.current) {
+        showToast(
+          'warn',
+          'Uzak Windows sunucusu bu oturumda dosya panosu akışını (CB_STREAM_FILECLIP_ENABLED) desteklemiyor veya devre dışı bırakmış.',
+          6500
+        );
+        return;
+      }
+
       try {
         // Dosya içeriklerini yerel bellekte beklet; uzak Explorer Paste istediğinde
         // file_contents_request_callback -> submit_file_contents ile parça parça gönderilir.
         stagedFilesRef.current = validFiles;
+        stagedFilesAtRef.current = Date.now();
         fileRequestSeenRef.current = false;
+        formatListAckRef.current = null;
+        lastCliprdrWarningRef.current = null;
 
         // IronRDP WASM initiate_file_copy yalnızca metadata nesneleri bekler
         const descriptors = validFiles.map((f) => ({
@@ -550,6 +648,14 @@ export function RdpSessionView({
           });
         }
 
+        if (fileClipUnsupportedRef.current || lastCliprdrWarningRef.current) {
+          const reason = lastCliprdrWarningRef.current
+            ? describeCliprdrFailure(lastCliprdrWarningRef.current)
+            : 'Uzak Windows sunucusu dosya panosu akışını (CB_STREAM_FILECLIP_ENABLED) kabul etmedi.';
+          showToast('warn', reason, 6500);
+          return;
+        }
+
         const totalSize = validFiles.reduce((acc, f) => acc + f.size, 0);
         if (autoPasteAfter) {
           pendingAutoPasteRef.current = true;
@@ -563,16 +669,39 @@ export function RdpSessionView({
           autoPasteTimerRef.current = window.setTimeout(() => {
             flushPendingAutoPaste();
           }, 450);
-          // Uzak Explorer 2,5 sn içinde dosya verisi istemediyse net bilgi ver
+          // Uzak Explorer 2,5 sn içinde dosya verisi istemediyse net teşhis bilgisini ver
           autoPasteCheckTimerRef.current = window.setTimeout(() => {
             autoPasteCheckTimerRef.current = null;
-            if (!fileRequestSeenRef.current && stagedFilesRef.current.length > 0) {
+            if (fileRequestSeenRef.current || stagedFilesRef.current.length === 0) return;
+
+            if (fileClipUnsupportedRef.current || lastCliprdrWarningRef.current) {
+              const reason = lastCliprdrWarningRef.current
+                ? describeCliprdrFailure(lastCliprdrWarningRef.current)
+                : 'Uzak Windows sunucusu dosya panosu akışını (CB_STREAM_FILECLIP_ENABLED) kabul etmedi.';
+              showToast('warn', reason, 6500);
+              return;
+            }
+            if (formatListAckRef.current === 'rejected') {
               showToast(
                 'warn',
-                'Dosya uzak panoya eklendi fakat sunucu dosya verisini istemedi. Hedef klasörün içine tıklayıp tekrar Ctrl+V veya Sağ Tık → Yapıştır deneyin.',
+                'Uzak Windows sunucusu dosya pano bildirimini reddetti (RDP pano ilkesi kapalı olabilir).',
                 6000
               );
+              return;
             }
+            if (formatListAckRef.current === null) {
+              showToast(
+                'warn',
+                'Uzak sunucu dosya pano bildirimine yanıt vermedi (FormatListResponse gelmedi). Sunucuda rdpclip.exe kapalı olabilir.',
+                6500
+              );
+              return;
+            }
+            showToast(
+              'warn',
+              'Sunucu dosya pano bildirimini kabul etti fakat Explorer dosya verisini istemedi. Hedef klasörün içine tıklayıp tekrar Ctrl+V veya Sağ Tık → Yapıştır deneyin.',
+              6000
+            );
           }, 2500);
           showToast(
             'info',
@@ -580,6 +709,18 @@ export function RdpSessionView({
             3000
           );
         } else {
+          if (autoPasteCheckTimerRef.current) {
+            window.clearTimeout(autoPasteCheckTimerRef.current);
+          }
+          autoPasteCheckTimerRef.current = window.setTimeout(() => {
+            autoPasteCheckTimerRef.current = null;
+            if (fileClipUnsupportedRef.current || lastCliprdrWarningRef.current) {
+              const reason = lastCliprdrWarningRef.current
+                ? describeCliprdrFailure(lastCliprdrWarningRef.current)
+                : 'Uzak Windows sunucusu dosya panosu akışını (CB_STREAM_FILECLIP_ENABLED) kabul etmedi.';
+              showToast('warn', reason, 6500);
+            }
+          }, 600);
           showToast(
             'ok',
             `${validFiles.length} dosya (${formatBytesTr(totalSize)}) uzak panoya alındı. Hedef klasöre tıklayıp Ctrl+V veya Sağ Tık → Yapıştır kullanın.`,
@@ -625,6 +766,10 @@ export function RdpSessionView({
     clearResizeTimers();
     clearClipboardTimers();
     stagedFilesRef.current = [];
+    stagedFilesAtRef.current = 0;
+    fileClipUnsupportedRef.current = false;
+    lastCliprdrWarningRef.current = null;
+    formatListAckRef.current = null;
     const active = sessionRef.current;
     sessionRef.current = null;
     if (active) {
@@ -741,11 +886,14 @@ export function RdpSessionView({
       });
 
       // Uzak masaüstü yapıştırma istediğinde yerel panodan metni oku ve gönder
+      // (Uzak panoda aktif dosya transferi varsa eski metinle dosyanın üzerine yazma)
       builder.forceClipboardUpdateCallback(() => {
+        if (stagedFilesRef.current.length > 0) return;
         if (!navigator.clipboard?.readText) return;
         navigator.clipboard
           .readText()
           .then((text) => {
+            if (stagedFilesRef.current.length > 0) return;
             if (text && text !== lastLocalTextRef.current) {
               void pushTextToRemoteClipboard(text, false);
             }
@@ -856,6 +1004,7 @@ export function RdpSessionView({
       builder.extension(
         new Extension('format_list_response_callback', (accepted: unknown) => {
           const isRejected = accepted === false || accepted === 'fail';
+          formatListAckRef.current = isRejected ? 'rejected' : 'ok';
           if (isRejected) {
             if (autoPasteTimerRef.current) {
               window.clearTimeout(autoPasteTimerRef.current);
@@ -986,6 +1135,16 @@ export function RdpSessionView({
 
       const text = e.clipboardData?.getData('text/plain');
       if (text) {
+        // Dosya sürükle-bırak / Dosya Gönder sonrası eski metin panosu dosyayı ezmesin
+        if (
+          stagedFilesRef.current.length > 0 &&
+          (text === lastLocalTextRef.current || Date.now() - stagedFilesAtRef.current < 15000)
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          sendCtrlVKeys();
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
         void pushTextToRemoteClipboard(text, false).then((ok) => {
