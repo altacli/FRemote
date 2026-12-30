@@ -227,7 +227,7 @@ export function PortScanModal({
                 list="portscan-hosts"
                 value={host}
                 onChange={(e) => setHost(e.target.value)}
-                placeholder="Örn: 10.40.83.2 veya sunucu.ornek.com"
+                placeholder="Örn: 192.168.1.50 veya sunucu.ornek.com"
                 className="w-full h-9 px-3 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
               />
               <datalist id="portscan-hosts">
